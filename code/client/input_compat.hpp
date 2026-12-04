@@ -296,6 +296,7 @@ struct PointerModeInputs {
 	bool minimized = false;
 	bool fullscreen = false;
 	bool relativeAvailable = true; // in_mouse selects a relative device
+	bool drawMenuCursor = false;
 };
 
 struct PointerMode {
@@ -493,7 +494,7 @@ pathological finite extreme to its equivalent turn before the legacy macro.
 
 		case PointerOwner::Menu:
 			mode.reportAbsolute = true;
-			mode.showSystemCursor = true;
+			mode.showSystemCursor = !inputs.drawMenuCursor;
 			mode.confineToWindow = inputs.fullscreen;
 			break;
 

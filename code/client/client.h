@@ -370,6 +370,7 @@ struct clientStatic_t {
 	qhandle_t	whiteShader;
 	qhandle_t	consoleShader;
 	qhandle_t	cursorShader;
+	int			menuPointerX, menuPointerY; // drawable pixels, before native UI scaling
 
 	int			lastVidRestart;
 	int			soundMuted;
@@ -628,6 +629,7 @@ void	SCR_Init( void );
 void	SCR_Done( void );
 void	SCR_UpdateScreen( void );
 qboolean CL_UIMenusAreVisible( void );
+qboolean CL_UseDrawnMenuCursor( void );
 
 void	SCR_DebugGraph( float value );
 

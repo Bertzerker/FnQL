@@ -327,7 +327,7 @@ fnql::input::PointerOwner ResolveOwner( int catcher, bool consoleAbsolute )
 
 fnql::input::PointerMode ResolveMode( fnql::input::PointerOwner owner,
 	bool fullscreen, bool focused = true, bool minimized = false,
-	bool relativeAvailable = true )
+	bool relativeAvailable = true, bool drawMenuCursor = false )
 {
 	fnql::input::PointerModeInputs inputs;
 	inputs.owner = owner;
@@ -335,6 +335,7 @@ fnql::input::PointerMode ResolveMode( fnql::input::PointerOwner owner,
 	inputs.focused = focused;
 	inputs.minimized = minimized;
 	inputs.relativeAvailable = relativeAvailable;
+	inputs.drawMenuCursor = drawMenuCursor;
 	return fnql::input::ResolvePointerMode( inputs );
 }
 
@@ -404,6 +405,9 @@ void TestPointerPresentation()
 	CHECK( fullscreenMenu.confineToWindow );
 	CHECK( fullscreenMenu.reportAbsolute );
 	CHECK( fullscreenMenu.showSystemCursor );
+	const auto drawnMenu = ResolveMode( PointerOwner::Menu, true, true, false, true, true );
+	CHECK( drawnMenu.reportAbsolute && drawnMenu.confineToWindow && !drawnMenu.showSystemCursor );
+	CHECK( ResolveMode( PointerOwner::Menu, true, false, false, true, true ).showSystemCursor );
 	CHECK( !fullscreenMenu.relativeMotion );
 	CHECK( !fullscreenMenu.recenterPointer );
 

@@ -779,6 +779,7 @@ static PointerMode IN_ResolvePointerMode( PointerOwner owner )
 	fnql::input::PointerModeInputs inputs;
 
 	inputs.owner = owner;
+	inputs.drawMenuCursor = CL_UseDrawnMenuCursor();
 	inputs.focused = gw_active ? true : false;
 	inputs.minimized = gw_minimized ? true : false;
 	inputs.fullscreen = glw_state.cdsFullscreen ? true : false;

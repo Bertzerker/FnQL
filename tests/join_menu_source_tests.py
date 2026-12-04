@@ -132,18 +132,17 @@ class JoinMenuSourceTests(unittest.TestCase):
         self.assertIn("Com_DPrintf( \"CL_ToggleMenuInternal: catcher", body)
         self.assertIn("Key_GetCatcher(), (int)cls.state );", body)
 
-    def test_join_menu_uses_a_visible_polled_system_cursor(self) -> None:
+    def test_join_menu_uses_a_visible_polled_cursor(self) -> None:
         sdl_input = read_sdl_input()
         win_input = read_win_input()
         win_wndproc = read_win_wndproc()
         common = (ROOT / "code/qcommon/common.c").read_text(encoding="utf-8")
         qcommon = (ROOT / "code/qcommon/qcommon.h").read_text(encoding="utf-8")
 
-        # The menu owner keeps the visible OS cursor and is fed by a poll, not
-        # only by motion events, so a menu opened under a stationary pointer
-        # still gets deterministic coordinates.
+        # Both cursor presentations use the same absolute poll, including
+        # the initial position immediately after opening the menu.
         self.assertIn("case PointerOwner::Menu:", read_pointer_policy())
-        self.assertIn("mode.showSystemCursor = true;", read_pointer_policy())
+        self.assertIn("mode.showSystemCursor = !inputs.drawMenuCursor;", read_pointer_policy())
         self.assertIn("IN_ShowCursor( mode.showSystemCursor ? qtrue : qfalse );", sdl_input)
         self.assertIn("static void IN_PollAbsolutePointerPosition", sdl_input)
         self.assertIn(

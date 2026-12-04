@@ -1089,6 +1089,13 @@ static void SCR_DrawFontAtlasDebug( void ) {
 
 //=======================================================
 
+qboolean CL_UseDrawnMenuCursor( void ) {
+	const int owners = KEYCATCH_CONSOLE | KEYCATCH_BROWSER | KEYCATCH_UI;
+	return ( cls.glconfig.isFullscreen && gw_active && !gw_minimized && uivm && cls.cursorShader &&
+		( Key_GetCatcher() & owners ) == KEYCATCH_UI &&
+		!Cvar_VariableIntegerValue( "web_browserActive" ) ) ? qtrue : qfalse;
+}
+
 /*
 ==================
 SCR_DrawScreenField
@@ -1225,6 +1232,12 @@ static void SCR_DrawScreenField( stereoFrame_t stereoFrame ) {
 	// the menu draws next
 	if ( uiVisible && !browserSuppressUiRefresh ) {
 		VM_Call( uivm, 1, UI_REFRESH, cls.realtime );
+		if ( CL_UseDrawnMenuCursor() ) {
+			const float size = cls.glconfig.vidHeight * (32.0f / 480.0f);
+			ScopedRenderColor color( nullptr );
+			re.DrawStretchPic( cls.menuPointerX - size * 0.5f, cls.menuPointerY - size * 0.5f,
+				size, size, 0, 0, 1, 1, cls.cursorShader );
+		}
 	}
 
 	// Native connection and level-loading screens retain exclusive ownership of

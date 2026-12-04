@@ -227,6 +227,7 @@ static PointerMode IN_ResolvePointerMode( PointerOwner owner )
 	fnql::input::PointerModeInputs inputs;
 
 	inputs.owner = owner;
+	inputs.drawMenuCursor = CL_UseDrawnMenuCursor();
 	inputs.focused =
 		( gw_active && WIN_WindowFocused() && !WIN_InputSuspended() )
 			? true : false;
@@ -2025,10 +2026,13 @@ void IN_Frame( void ) {
 		}
 		s_pointerOwner = owner;
 		IN_DeactivateMouse();
-		// Win32's ShowCursor count is desktop-wide for this UI thread. Keep it
-		// visible for every free, absolute pointer; WM_SETCURSOR independently
-		// selects NULL over the windowed console's client area.
-		IN_SetSystemCursorVisible( qtrue );
+		// A fullscreen native menu draws its own pointer. WM_SETCURSOR
+		// independently selects NULL over the windowed console's client area.
+		if ( owner == PointerOwner::Menu && !mode.showSystemCursor ) {
+			IN_SetSystemCursorVisible( qfalse );
+		} else {
+			IN_SetSystemCursorVisible( qtrue );
+		}
 
 		if ( !mode.driveInput ) {
 			// Unfocused or minimized. Stop driving the overlay cursor from the

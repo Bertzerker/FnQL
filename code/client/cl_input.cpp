@@ -753,6 +753,8 @@ void CL_MouseAbsoluteEvent( int x, int y ) {
 		return;
 	} else if ( Key_GetCatcher() & KEYCATCH_UI ) {
 		if ( uivm ) {
+			cls.menuPointerX = x;
+			cls.menuPointerY = y;
 			CL_ProjectDrawableToRetailModule( uivm, &x, &y );
 			VM_Call( uivm, 2, UI_MOUSE_EVENT, x, y );
 		}
