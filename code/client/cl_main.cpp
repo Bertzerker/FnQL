@@ -4596,6 +4596,7 @@ static void CL_InitRenderer( void ) {
 	// uniquely named sidecar shader, which reproduces the complete QL variant.
 	cls.consoleShader = re.RegisterShader( "fnql/console" );
 	cls.cursorShader = re.RegisterShaderNoMip( "menu/art/3_cursor2" );
+	cls.menuCursorShader = re.RegisterShaderNoMip( "ui/assets/3_cursor3" );
 
 	// Rebuild every client-owned canvas from the renderer's actual drawable
 	// dimensions. This must precede console reflow: centred console extents use

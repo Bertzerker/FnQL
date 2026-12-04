@@ -370,6 +370,7 @@ struct clientStatic_t {
 	qhandle_t	whiteShader;
 	qhandle_t	consoleShader;
 	qhandle_t	cursorShader;
+	qhandle_t	menuCursorShader;
 	int			menuPointerX, menuPointerY; // drawable pixels, before native UI scaling
 
 	int			lastVidRestart;
