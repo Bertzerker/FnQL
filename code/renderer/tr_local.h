@@ -159,6 +159,7 @@ typedef struct {
 	vec3_t		shadowLightDir;	// normalized direction towards light
 #endif
 	qboolean	intShaderTime;
+    const float *iqmCorrections;
 } trRefEntity_t;
 
 
@@ -1621,6 +1622,7 @@ typedef struct model_s {
 	bmodel_t	*bmodel;		// only if type == MOD_BRUSH
 	md3Header_t	*md3[MD3_MAX_LODS];	// only if type == MOD_MESH
 	void	*modelData;			// only if type == (MOD_MDR | MOD_IQM)
+	iqmData_t *pointShadowIQM;	// optional skinned geometry for point-light depth passes
 
 	int			 numLods;
 } model_t;
@@ -1628,6 +1630,7 @@ typedef struct model_s {
 #define	MAX_MOD_KNOWN	1024
 
 void		R_ModelInit (void);
+qboolean RE_AddIQMWithCorrections(const refEntity_t *ent,int count,const float *matrices);
 model_t		*R_GetModelByHandle( qhandle_t hModel );
 int			R_LerpTag( orientation_t *tag, qhandle_t handle, int startFrame, int endFrame, 
 					 float frac, const char *tagName );
@@ -2941,6 +2944,8 @@ typedef struct {
 #endif
 
 	trRefEntity_t	entities[MAX_REFENTITIES];
+    int iqmCorrectionCount;
+    float iqmCorrections[192][64][12];
 	srfPoly_t	*polys;//[MAX_POLYS];
 	polyVert_t	*polyVerts;//[MAX_POLYVERTS];
 	renderCommandList_t	commands;

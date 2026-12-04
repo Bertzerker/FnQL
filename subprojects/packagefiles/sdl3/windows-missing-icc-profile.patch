@@ -1,0 +1,17 @@
+--- a/src/video/windows/SDL_windowswindow.c
++++ b/src/video/windows/SDL_windowswindow.c
+@@ -1421,6 +1421,14 @@
+     SDL_WindowData *data = window->internal;
+     char *filename_utf8;
+     void *iccProfileData = NULL;
++
++    if (!data->ICMFileName || !data->ICMFileName[0]) {
++        if (size) {
++            *size = 0;
++        }
++        SDL_SetError("No ICC profile is available for this window");
++        return NULL;
++    }
+ 
+     filename_utf8 = WIN_StringToUTF8W(data->ICMFileName);
+     if (filename_utf8) {

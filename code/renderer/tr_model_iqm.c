@@ -968,6 +968,7 @@ R_IQMModelBounds
 =============
 */
 static qboolean R_IQMModelBounds( const iqmData_t *data, const trRefEntity_t *ent, vec3_t mins, vec3_t maxs ) {
+    if (ent->iqmCorrections) return qfalse;
 	const vec_t		*oldBounds, *newBounds;
 	int		i;
 
@@ -1090,6 +1091,8 @@ void R_AddIQMSurfaces( trRefEntity_t *ent,
 #endif
 
 	data = tr.currentModel->modelData;
+	if ( casterContext && tr.currentModel->pointShadowIQM )
+		data = tr.currentModel->pointShadowIQM;
 	surface = data->surfaces;
 
 	// don't add third_person objects if not in a portal
@@ -1382,7 +1385,14 @@ void RB_IQMSurfaceAnim( const surfaceType_t *surface ) {
 		// compute interpolated joint matrices
 		ComputePoseMats( data, frame, oldframe, backlerp, poseMats );
 
-		// compute vertex blend influence matricies
+		if (backEnd.currentEntity->iqmCorrections) {
+            for (i=0;i<data->num_poses;i++) {
+                float corrected[12];
+                Matrix34Multiply(backEnd.currentEntity->iqmCorrections+12*i,poseMats+12*i,corrected);
+                Com_Memcpy(poseMats+12*i,corrected,sizeof(corrected));
+            }
+        }
+        // compute vertex blend influence matricies
 		for( i = 0; i < surf->num_influences; i++ ) {
 			int influence = surf->first_influence + i;
 			float *vtxMat = &influenceVtxMat[12*i];

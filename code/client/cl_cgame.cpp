@@ -2738,6 +2738,16 @@ Attempts to load cgame, preferring the retail native import-table bridge when
 that path is allowed, while preserving explicit bytecode/compiled fallback.
 ====================
 */
+// Opt-in native module extension. Keep the retail 128-slot import slab intact.
+static vm_t *CL_BindIQMPose(vm_t *vm) {
+    if (vm && vm->dllHandle && re.AddIQMWithCorrections) {
+        using Bind = void (QDECL *)(decltype(re.AddIQMWithCorrections));
+        Bind bind = reinterpret_cast<Bind>(Sys_LoadFunction(vm->dllHandle,"AfterLive_BindIQMCorrectionsV1"));
+        if (bind) bind(re.AddIQMWithCorrections);
+    }
+    return vm;
+}
+
 static vm_t *CL_LoadCGameVM( vmInterpret_t interpret ) {
 	vm_t	*vm;
 
@@ -2753,7 +2763,7 @@ static vm_t *CL_LoadCGameVM( vmInterpret_t interpret ) {
 			ql_cgame_imports, CGAME_NATIVE_API_VERSION );
 		if ( vm ) {
 			if ( vm->dllHandle || interpret != VMI_BYTECODE || !vm->compiled ) {
-				return vm;
+				return CL_BindIQMPose(vm);
 			}
 
 			VM_Free( vm );
@@ -2761,8 +2771,8 @@ static vm_t *CL_LoadCGameVM( vmInterpret_t interpret ) {
 		}
 	}
 
-	return VM_CreateNative( VM_CGAME, CL_CgameSystemCalls, CL_DllSyscall,
-		interpret, ql_cgame_imports, CGAME_NATIVE_API_VERSION );
+	return CL_BindIQMPose(VM_CreateNative( VM_CGAME, CL_CgameSystemCalls, CL_DllSyscall,
+		interpret, ql_cgame_imports, CGAME_NATIVE_API_VERSION ));
 }
 
 /*
