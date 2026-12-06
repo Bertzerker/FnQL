@@ -159,6 +159,10 @@ a product path.
   slab (`G_QL_IMPORT_COMPAT_BASE` onward) only after `//trap_GetValue` reports
   `COM_TRAP_GETVALUE`. Retail engines have no such cvar, so the same module
   stays retail-safe.
+- The server-side `VerifiedSteamClient_FnQL:<slot>` value is `1` when the
+  client identity came from the connection and the active Steam provider
+  verified its ticket. Other valid slots return `0`. The game module owns
+  the administrator access list.
 - Structures shared by pointer (`playerState_t`, `entityState_t`,
   `trajectory_t`, `usercmd_t`, `vmCvar_t`, `trace_t`, `entityShared_t`,
   `sharedEntity_t`, `fnqlModuleInfo_t`) are defined here, in the engine.
@@ -327,8 +331,10 @@ out-of-band `print` packets.
 FnQL releases bundle the FnQL-game modules built from the commit pinned in
 `version/fnql_game.json`: `baseq3/fnql_qagamex86.dll`, `fnql_cgamex86.dll`
 and `fnql_uix86.dll` in the Windows x86 packages, the `i386.so` set in the
-Linux i686 package, and the `x86_64.dll` / `x86_64.so` sets in the x86_64
-packages. On x86_64 there are no retail Windows modules, so FnQL-game is the
+Linux i686 package. CI also stages the `x86_64.dll` / `x86_64.so` sets and
+validates x86_64 packages, but releases withhold them until that target has
+the Steam provider and the WebUI (AGENTS.md constraint 10). On x86_64 there
+are no retail Windows modules, so FnQL-game is the
 game there (a Linux x86_64 server can also fall back to retail's
 `qagamex64.so`). Extracting a package into the Quake Live folder puts them in
 `<Quake Live>/baseq3`, which is on the search path, so the default `auto`

@@ -461,6 +461,19 @@ void *GVM_ArgPtr( intptr_t intValue )
 
 static bool SV_GetValue( char* value, int valueSize, const char* key )
 {
+	static constexpr char verifiedSteamClient[] = "VerifiedSteamClient_FnQL:";
+	if ( !Q_stricmpn( key, verifiedSteamClient, sizeof( verifiedSteamClient ) - 1 ) ) {
+		int slot = -1;
+		char trailing;
+		if ( std::sscanf( key + sizeof( verifiedSteamClient ) - 1, "%d%c", &slot, &trailing ) != 1 ||
+			!SV_IsClientIndex( slot ) ) return false;
+
+		const client_t &client = svs.clients[slot];
+		const bool verified = client.platformSteamIdFromConnection && client.platformAuthTicketSession &&
+			SV_PlatformServiceAvailable( SV_PLATFORM_CAPABILITY_AUTH ) && SV_VerifyClientSteamAuth( slot );
+		Q_strncpyz( value, verified ? "1" : "0", valueSize );
+		return true;
+	}
 	if ( !Q_stricmp( key, "SVF_SELF_PORTAL2_Q3E" ) )
 	{
 		Com_sprintf( value, valueSize, "%i", SVF_SELF_PORTAL2 );

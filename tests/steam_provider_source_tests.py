@@ -109,6 +109,14 @@ class SteamProviderSourceTests(unittest.TestCase):
         self.assertIn("FNQL_STEAM_EVENT_AUTH_RESULT", server)
         self.assertIn("Final asynchronous validation for an accepted begin_auth_session", api)
 
+    def test_server_getvalue_requires_a_verified_steam_ticket(self) -> None:
+        source = (ROOT / "code/server/sv_game.cpp").read_text(encoding="utf-8")
+        value = source.split('"VerifiedSteamClient_FnQL:"', 1)[1].split('"SVF_SELF_PORTAL2_Q3E"', 1)[0]
+        self.assertIn("!SV_IsClientIndex( slot )", value)
+        self.assertIn("client.platformSteamIdFromConnection && client.platformAuthTicketSession &&", value)
+        self.assertIn("SV_PlatformServiceAvailable( SV_PLATFORM_CAPABILITY_AUTH ) && SV_VerifyClientSteamAuth( slot )", value)
+        self.assertIn('verified ? "1" : "0"', value)
+
     def test_fnql_client_uses_retail_ticket_shape_and_no_steam_fallback(self) -> None:
         client = (ROOT / "code/client/cl_main.cpp").read_text(encoding="utf-8")
         builder = (ROOT / "code/client/retail_challenge.hpp").read_text(encoding="utf-8")
