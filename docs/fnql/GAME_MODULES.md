@@ -159,6 +159,10 @@ a product path.
   slab (`G_QL_IMPORT_COMPAT_BASE` onward) only after `//trap_GetValue` reports
   `COM_TRAP_GETVALUE`. Retail engines have no such cvar, so the same module
   stays retail-safe.
+- The server-side `VerifiedSteamClient_FnQL:<slot>` value is `1` when the
+  client identity came from the connection and the active Steam provider
+  verified its ticket. Other valid slots return `0`. The game module owns
+  the administrator access list.
 - Structures shared by pointer (`playerState_t`, `entityState_t`,
   `trajectory_t`, `usercmd_t`, `vmCvar_t`, `trace_t`, `entityShared_t`,
   `sharedEntity_t`, `fnqlModuleInfo_t`) are defined here, in the engine.
