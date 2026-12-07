@@ -2301,6 +2301,8 @@ void RB_StageIteratorGeneric( void )
 		if ( tess.vboIndex && RB_StageIteratorVBODlight() ) {
 			return;
 		}
+		// The fallback supplies client-memory pointers to OpenGL.
+		VBO_UnBind();
 #endif
 		ARB_LightingPass();
 		return;
