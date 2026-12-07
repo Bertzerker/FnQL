@@ -163,6 +163,8 @@ static qhandle_t R_RegisterMDR(const char *name, model_t *mod)
 R_RegisterIQM
 ====================
 */
+#include "../renderercommon/tr_iqm_shadow.h"
+
 static qhandle_t R_RegisterIQM(const char *name, model_t *mod)
 {
 	union {
@@ -190,6 +192,7 @@ static qhandle_t R_RegisterIQM(const char *name, model_t *mod)
 		return 0;
 	}
 	
+	R_LoadPointShadowIQM( mod, name );
 	return mod->index;
 }
 

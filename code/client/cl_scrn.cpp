@@ -1090,10 +1090,13 @@ static void SCR_DrawFontAtlasDebug( void ) {
 //=======================================================
 
 qboolean CL_UseDrawnMenuCursor( void ) {
-	const int owners = KEYCATCH_CONSOLE | KEYCATCH_BROWSER | KEYCATCH_UI;
-	return ( cls.glconfig.isFullscreen && gw_active && !gw_minimized && uivm && cls.menuCursorShader &&
-		( Key_GetCatcher() & owners ) == KEYCATCH_UI &&
-		!Cvar_VariableIntegerValue( "web_browserActive" ) ) ? qtrue : qfalse;
+	const int catcher = Key_GetCatcher();
+	if ( !cls.menuCursorShader || (catcher & (KEYCATCH_CONSOLE | KEYCATCH_BROWSER)) ||
+		Cvar_VariableIntegerValue( "web_browserActive" ) ) return qfalse;
+	if ( catcher & KEYCATCH_UI )
+		return (cls.glconfig.isFullscreen && gw_active && !gw_minimized && uivm) ? qtrue : qfalse;
+	return ( (catcher & KEYCATCH_CGAME) && cgvm && cls.state == CA_ACTIVE &&
+		Cvar_VariableIntegerValue( "ui_voteactive" ) && !Cvar_VariableIntegerValue( "ui_endMapVotingDisabled" ) ) ? qtrue : qfalse;
 }
 
 /*
@@ -1232,12 +1235,12 @@ static void SCR_DrawScreenField( stereoFrame_t stereoFrame ) {
 	// the menu draws next
 	if ( uiVisible && !browserSuppressUiRefresh ) {
 		VM_Call( uivm, 1, UI_REFRESH, cls.realtime );
-		if ( CL_UseDrawnMenuCursor() ) {
-			const float size = cls.glconfig.vidHeight * (32.0f / 480.0f);
-			ScopedRenderColor color( nullptr );
-			re.DrawStretchPic( cls.menuPointerX - size * 0.5f, cls.menuPointerY - size * 0.5f,
-				size, size, 0, 0, 1, 1, cls.menuCursorShader );
-		}
+	}
+	if ( !browserSuppressUiRefresh && CL_UseDrawnMenuCursor() ) {
+		const float size = cls.glconfig.vidHeight * (32.0f / 480.0f);
+		ScopedRenderColor color( nullptr );
+		re.DrawStretchPic( cls.menuPointerX - size * 0.5f, cls.menuPointerY - size * 0.5f,
+			size, size, 0, 0, 1, 1, cls.menuCursorShader );
 	}
 
 	// Native connection and level-loading screens retain exclusive ownership of

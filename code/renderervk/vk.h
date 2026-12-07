@@ -19,7 +19,6 @@
 #define STAGING_BUFFER_SIZE_HI (24 * 1024 * 1024) /* enough for max.texture size upload with all mip levels at once */
 
 #define IMAGE_CHUNK_SIZE (32 * 1024 * 1024)
-#define MAX_IMAGE_CHUNKS 56
 
 #define NUM_COMMAND_BUFFERS 2	// number of command buffers / render semaphores / framebuffer sets
 
@@ -877,7 +876,6 @@ typedef struct {
 	VkFormat depth_format;
 	VkFormat bloom_format;
 
-	VkImageLayout initSwapchainLayout;
 
 	qboolean clearAttachment;		// requires VK_IMAGE_USAGE_TRANSFER_DST_BIT for swapchains
 	qboolean fboActive;
@@ -953,7 +951,8 @@ typedef struct {
 	// Memory allocations.
 	//
 	int num_image_chunks;
-	ImageChunk image_chunks[MAX_IMAGE_CHUNKS];
+	int image_chunk_capacity;
+	ImageChunk *image_chunks;
 
 	//
 	// State.

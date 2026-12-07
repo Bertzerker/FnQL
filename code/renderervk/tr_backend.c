@@ -4339,10 +4339,11 @@ void RB_ExecuteRenderCommands( const void *data ) {
 		default:
 			// stop rendering
 #ifdef USE_VULKAN
-			vk_end_frame();
-//			if (com_errorEntered && (begin_frame_called && !end_frame_called)) {
-//				vk_end_frame();
-//			}
+			// A font atlas flush may split a frame into several command lists.
+			// Finish the batch here; RC_SWAP_BUFFERS submits the frame.
+			if ( vk.frame_count ) {
+				RB_EndSurface();
+			}
 #else
 			backEnd.pc.msec = R_ProfileMilliseconds() - backEnd.pc.msec;
 #endif

@@ -196,6 +196,7 @@ void R_InitNextFrame( void ) {
 	r_firstSceneDlight = 0;
 
 	r_numentities = 0;
+	backEndData->iqmCorrectionCount = 0;
 	r_firstSceneEntity = 0;
 
 	r_numpolys = 0;
@@ -466,6 +467,8 @@ void RE_AddRefEntityToScene( const refEntity_t *ent, qboolean intShaderTime ) {
 
 	R_TrackMuzzleFlashLightEntity( ent );
 	backEndData->entities[r_numentities].e = *ent;
+	backEndData->entities[r_numentities].iqmCorrections = NULL;
+	backEndData->entities[r_numentities].iqmCorrectionJoints = 0;
 	backEndData->entities[r_numentities].lightingCalculated = qfalse;
 	backEndData->entities[r_numentities].intShaderTime = intShaderTime;
 
@@ -478,6 +481,25 @@ void RE_AddRefEntityToScene( const refEntity_t *ent, qboolean intShaderTime ) {
 RE_AddDynamicLightToSceneWithShadowEligibility
 =====================
 */
+qboolean RE_AddIQMWithCorrections( const refEntity_t *ent, int count, const float *matrices ) {
+	int index = r_numentities;
+	model_t *model;
+	float *dest;
+
+	if ( !tr.registered || !ent || !matrices || ent->reType != RT_MODEL ||
+		count < 1 || count > ARRAY_LEN(backEndData->iqmCorrections[0]) ||
+		backEndData->iqmCorrectionCount >= ARRAY_LEN(backEndData->iqmCorrections) ) return qfalse;
+	model = R_GetModelByHandle(ent->hModel);
+	if ( model->type != MOD_IQM || ((iqmData_t *)model->modelData)->num_poses != count ) return qfalse;
+	RE_AddRefEntityToScene(ent, qfalse);
+	if ( index == r_numentities ) return qfalse;
+	dest = backEndData->iqmCorrections[backEndData->iqmCorrectionCount++][0];
+	Com_Memcpy(dest, matrices, count * 12 * sizeof(float));
+	backEndData->entities[index].iqmCorrections = dest;
+	backEndData->entities[index].iqmCorrectionJoints = count;
+	return qtrue;
+}
+
 static void RE_AddDynamicLightToSceneWithShadowEligibility( const vec3_t org,
 	float intensity, float r, float g, float b, int additive,
 	qboolean shadowEligible ) {

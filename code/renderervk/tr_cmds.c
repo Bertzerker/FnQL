@@ -553,7 +553,9 @@ static void R_IssueRenderCommands( void ) {
 
 	if ( backEnd.screenshotMask == 0 && !backEnd.levelshotPending &&
 		!backEnd.screenshotCubeActive && !backEnd.screenshotCubeFrontPending ) {
-		if ( ri.CL_IsMinimized() )
+		// SDL reports a hidden client as minimized. Keep rendering to its offscreen target.
+		if ( ri.CL_IsMinimized() && !( RE_CanMinimize() &&
+			ri.Cvar_VariableIntegerValue( "com_headless" ) == 2 ) )
 			return; // skip backend when minimized
 		if ( backEnd.throttle )
 			return; // or throttled on demand

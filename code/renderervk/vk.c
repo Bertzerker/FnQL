@@ -1,5 +1,6 @@
 #include "tr_local.h"
 #include "vk.h"
+#include <limits.h>
 #include "../renderercommon/tr_menu_blur.h"
 #include "../renderercommon/tr_motion_blur.h"
 #include "../renderercommon/tr_underwater.h"
@@ -696,8 +697,8 @@ static void record_image_layout_transition( VkCommandBuffer command_buffer, VkIm
 			barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 			break;
 		case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
-			dst_stage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-			barrier.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+			dst_stage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+			barrier.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 			break;
 		case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
 			dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -1563,17 +1564,6 @@ static void vk_create_swapchain( VkPhysicalDevice physical_device, VkDevice devi
 		SET_OBJECT_NAME( vk.swapchain_rendering_finished[i], va( "swapchain_rendering_finished semaphore %i", i ), VK_DEBUG_REPORT_OBJECT_TYPE_SEMAPHORE_EXT );
 	}
 
-	if ( vk.initSwapchainLayout != VK_IMAGE_LAYOUT_UNDEFINED ) {
-		VkCommandBuffer command_buffer = begin_command_buffer();
-
-		for ( i = 0; i < vk.swapchain_image_count; i++ ) {
-			record_image_layout_transition( command_buffer, vk.swapchain_images[i],
-				VK_IMAGE_ASPECT_COLOR_BIT,
-				VK_IMAGE_LAYOUT_UNDEFINED, vk.initSwapchainLayout, 0, 0 );
-		}
-
-		end_command_buffer( command_buffer, __func__ );
-	}
 }
 
 
@@ -1784,7 +1774,7 @@ static void vk_create_render_passes( void )
 		attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;		// needed for presentation
 		attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 		attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-		attachments[0].initialLayout = vk.initSwapchainLayout;
+		attachments[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 		attachments[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 	}
 	else
@@ -1917,6 +1907,7 @@ static void vk_create_render_passes( void )
 		VK_CHECK( qvkCreateRenderPass( device, &desc, NULL, &vk.render_pass.main ) );
 		SET_OBJECT_NAME( vk.render_pass.main, "render pass - main", VK_DEBUG_REPORT_OBJECT_TYPE_RENDER_PASS_EXT );
 
+		attachments[0].initialLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 		attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 		attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 		attachments[1].stencilLoadOp = glConfig.stencilBits ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -2193,7 +2184,7 @@ static void vk_create_render_passes( void )
 	attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE; // needed for presentation
 	attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 	attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	attachments[0].initialLayout = vk.initSwapchainLayout;
+	attachments[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	attachments[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 
 	desc.dependencyCount = 1;
@@ -2384,8 +2375,21 @@ static void allocate_and_bind_image_memory(VkImage image) {
 
 	// Allocate a new chunk in case we couldn't find suitable existing chunk.
 	if (chunk == NULL) {
-		if (vk_world.num_image_chunks >= MAX_IMAGE_CHUNKS) {
-			ri.Error(ERR_FATAL, "Vulkan: image chunk limit has been reached" );
+		if ( vk_world.num_image_chunks == vk_world.image_chunk_capacity ) {
+			int capacity;
+			ImageChunk *chunks;
+
+			if ( vk_world.image_chunk_capacity > INT_MAX / ( 2 * sizeof( ImageChunk ) ) ) {
+				ri.Error( ERR_FATAL, "Vulkan: world image allocation table is too large" );
+			}
+			capacity = vk_world.image_chunk_capacity ? 2 * vk_world.image_chunk_capacity : 16;
+			chunks = ri.Malloc( capacity * sizeof( *chunks ) );
+			if ( vk_world.image_chunks ) {
+				Com_Memcpy( chunks, vk_world.image_chunks, vk_world.num_image_chunks * sizeof( *chunks ) );
+				ri.Free( vk_world.image_chunks );
+			}
+			vk_world.image_chunks = chunks;
+			vk_world.image_chunk_capacity = capacity;
 		}
 
 		chunk = &vk_world.image_chunks[vk_world.num_image_chunks];
@@ -4524,8 +4528,6 @@ void vk_init_descriptors( void )
 			SET_OBJECT_NAME( vk.liquidSnapshot.color_descriptor, "liquid snapshot descriptor",
 				VK_DEBUG_REPORT_OBJECT_TYPE_DESCRIPTOR_SET_EXT );
 		}
-
-		vk_update_attachment_descriptors();
 	}
 
 	if ( vk.depth_fade_image_view )
@@ -4538,8 +4540,6 @@ void vk_init_descriptors( void )
 
 		VK_CHECK( qvkAllocateDescriptorSets( vk.device, &alloc, &vk.depth_fade_descriptor ) );
 		SET_OBJECT_NAME( vk.depth_fade_descriptor, "depth fade descriptor", VK_DEBUG_REPORT_OBJECT_TYPE_DESCRIPTOR_SET_EXT );
-
-		vk_update_attachment_descriptors();
 	}
 
 	if ( vk.dlight_shadow_image_view )
@@ -4552,8 +4552,6 @@ void vk_init_descriptors( void )
 
 		VK_CHECK( qvkAllocateDescriptorSets( vk.device, &alloc, &vk.dlight_shadow_descriptor ) );
 		SET_OBJECT_NAME( vk.dlight_shadow_descriptor, "dlight shadow atlas descriptor", VK_DEBUG_REPORT_OBJECT_TYPE_DESCRIPTOR_SET_EXT );
-
-		vk_update_attachment_descriptors();
 	}
 
 	if ( vk.spot_shadow_image_view )
@@ -4566,8 +4564,6 @@ void vk_init_descriptors( void )
 
 		VK_CHECK( qvkAllocateDescriptorSets( vk.device, &alloc, &vk.spot_shadow_descriptor ) );
 		SET_OBJECT_NAME( vk.spot_shadow_descriptor, "spot shadow atlas descriptor", VK_DEBUG_REPORT_OBJECT_TYPE_DESCRIPTOR_SET_EXT );
-
-		vk_update_attachment_descriptors();
 	}
 
 	if ( vk.csm_shadow_image_view )
@@ -4580,9 +4576,10 @@ void vk_init_descriptors( void )
 
 		VK_CHECK( qvkAllocateDescriptorSets( vk.device, &alloc, &vk.csm_shadow_descriptor ) );
 		SET_OBJECT_NAME( vk.csm_shadow_descriptor, "csm shadow atlas descriptor", VK_DEBUG_REPORT_OBJECT_TYPE_DESCRIPTOR_SET_EXT );
-
-		vk_update_attachment_descriptors();
 	}
+
+	// The pool is reset on a map change. Publish writes only after every set is allocated.
+	vk_update_attachment_descriptors();
 }
 
 
@@ -6403,7 +6400,7 @@ static void vk_create_attachments( void )
 	SET_OBJECT_NAME( vk.liquidSnapshot.color_image, "liquid snapshot attachment", VK_DEBUG_REPORT_OBJECT_TYPE_IMAGE_EXT );
 	SET_OBJECT_NAME( vk.liquidSnapshot.color_image_view, "liquid snapshot attachment", VK_DEBUG_REPORT_OBJECT_TYPE_IMAGE_VIEW_EXT );
 
-	SET_OBJECT_NAME( vk.capture.image, "capture image", VK_DEBUG_REPORT_OBJECT_TYPE_IMAGE_VIEW_EXT );
+	SET_OBJECT_NAME( vk.capture.image, "capture image", VK_DEBUG_REPORT_OBJECT_TYPE_IMAGE_EXT );
 	SET_OBJECT_NAME( vk.capture.image_view, "capture image view", VK_DEBUG_REPORT_OBJECT_TYPE_IMAGE_VIEW_EXT );
 
 	for ( i = 0; i < VK_NUM_MENU_BLUR_IMAGES; i++ )
@@ -7395,8 +7392,6 @@ void vk_initialize( void )
 	vk.renderPassIndex = RENDER_PASS_MAIN; // default render pass
 
 	// swapchain
-	vk.initSwapchainLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-	//vk.initSwapchainLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	vk_create_swapchain( vk.physical_device, vk.device, vk_surface, vk.present_format, &vk.swapchain, qtrue );
 
 	// color/depth attachments
@@ -7858,6 +7853,9 @@ __cleanup:
 	if ( vk.device != VK_NULL_HANDLE ) {
 		qvkDestroyDevice( vk.device, NULL );
 	}
+	if ( vk_world.image_chunks ) {
+		ri.Free( vk_world.image_chunks );
+	}
 
 	deinit_device_functions();
 
@@ -7923,6 +7921,9 @@ void vk_release_resources( void ) {
 	}
 #endif
 
+	if ( vk_world.image_chunks ) {
+		ri.Free( vk_world.image_chunks );
+	}
 	Com_Memset( &vk_world, 0, sizeof( vk_world ) );
 
 	// Reset geometry buffers offsets
@@ -11113,7 +11114,9 @@ static void vk_begin_render_pass( VkRenderPass renderPass, VkFramebuffer frameBu
 	label = vk_render_pass_label( renderPass );
 	Q_strncpyz( vk_current_render_pass_label, label, sizeof( vk_current_render_pass_label ) );
 	vk_current_render_pass = renderPass;
-	vk_write_timestamp( va( "%s begin", label ), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT );
+	if ( vk.cmd->timestamp_query_valid ) {
+		vk_write_timestamp( va( "%s begin", label ), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT );
+	}
 	vk_begin_debug_label( vk.cmd->command_buffer, label, 0.25f, 0.55f, 0.95f, 1.0f );
 	qvkCmdBeginRenderPass( vk.cmd->command_buffer, &render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE );
 
@@ -11247,7 +11250,9 @@ void vk_end_render_pass( void )
 		vk_depth_fade_uses_depth_resolve() ) ? qtrue : qfalse;
 
 	qvkCmdEndRenderPass( vk.cmd->command_buffer );
-	vk_write_timestamp( va( "%s end", vk_current_render_pass_label[0] ? vk_current_render_pass_label : "render pass" ), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT );
+	if ( vk.cmd->timestamp_query_valid ) {
+		vk_write_timestamp( va( "%s end", vk_current_render_pass_label[0] ? vk_current_render_pass_label : "render pass" ), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT );
+	}
 	vk_end_debug_label( vk.cmd->command_buffer );
 	if ( depthFadeResolved ) {
 		vk.depth_fade_copied = qtrue;
@@ -11831,6 +11836,16 @@ static void vk_reset_frame_resource_arena( vk_tess_t *frame )
 	Com_Memset( &frame->descriptor_set, 0, sizeof( frame->descriptor_set ) );
 	frame->descriptor_set.start = ~0U;
 
+	// Some pipeline variants statically reference optional samplers on the first draw.
+	if ( tr.whiteImage && tr.whiteImage->descriptor ) {
+		uint32_t set;
+		frame->descriptor_set.start = VK_DESC_TEXTURE0;
+		frame->descriptor_set.end = MIN( vk.maxBoundDescriptorSets, VK_DESC_COUNT ) - 1;
+		for ( set = VK_DESC_TEXTURE0; set <= frame->descriptor_set.end; set++ ) {
+			frame->descriptor_set.current[set] = tr.whiteImage->descriptor;
+		}
+	}
+
 	Com_Memset( &frame->scissor_rect, 0, sizeof( frame->scissor_rect ) );
 
 	vk.stats.push_size = 0;
@@ -11855,13 +11870,7 @@ void vk_begin_frame( void )
 		vk.cmd->waitForFence = qfalse;
 		res = qvkWaitForFences( vk.device, 1, &vk.cmd->rendering_finished_fence, VK_FALSE, 1e10 );
 		if ( res != VK_SUCCESS ) {
-			if ( res == VK_ERROR_DEVICE_LOST ) {
-				// silently discard previous command buffer
-				ri.Printf( PRINT_WARNING, "Vulkan: %s returned %s", "vkWaitForFences", vk_result_string( res ) );
-			}
-			else {
-				ri.Error( ERR_FATAL, "Vulkan: %s returned %s", "vkWaitForFences", vk_result_string( res ) );
-			}
+			ri.Error( ERR_FATAL, "vkWaitForFences returned %s", vk_result_string( res ) );
 		}
 		VK_CHECK( qvkResetFences( vk.device, 1, &vk.cmd->rendering_finished_fence ) );
 		vk_report_frame_timestamps( vk.cmd );
@@ -11874,7 +11883,7 @@ _retry:
 		res = qvkAcquireNextImageKHR( vk.device, vk.swapchain, 1 * 1000000000ULL, vk.cmd->image_acquired, VK_NULL_HANDLE, &vk.cmd->swapchain_image_index );
 		// when running via RDP: "Application has already acquired the maximum number of images (0x2)"
 		// probably caused by "device lost" errors
-		if ( res < 0 ) {
+		if ( res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR ) {
 			if ( res == VK_ERROR_OUT_OF_DATE_KHR && retry == qfalse ) {
 				// swapchain re-creation needed
 				retry = qtrue;
@@ -11894,8 +11903,10 @@ _retry:
 
 	VK_CHECK( qvkBeginCommandBuffer( vk.cmd->command_buffer, &begin_info ) );
 	vk_begin_debug_label( vk.cmd->command_buffer, "frame", 0.1f, 0.8f, 0.35f, 1.0f );
-	vk_reset_frame_timestamps( vk.cmd );
-	vk_write_timestamp( "frame begin", VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT );
+	if ( r_speeds && r_speeds->integer == 7 ) {
+		vk_reset_frame_timestamps( vk.cmd );
+		vk_write_timestamp( "frame begin", VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT );
+	}
 #ifdef USE_VBO
 	VBO_ResetRecordStats();
 #endif
@@ -12018,7 +12029,7 @@ void vk_end_frame( void )
 			qvkCmdDraw( vk.cmd->command_buffer, 4, 1, 0, 0 );
 		}
 
-		if ( !ri.CL_IsMinimized() )
+		if ( vk.cmd->swapchain_image_acquired )
 		{
 			vk_end_render_pass();
 
@@ -12038,7 +12049,9 @@ void vk_end_frame( void )
 	}
 
 	vk_end_render_pass();
-	vk_write_timestamp( "frame end", VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT );
+	if ( vk.cmd->timestamp_query_valid ) {
+		vk_write_timestamp( "frame end", VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT );
+	}
 	vk_end_debug_label( vk.cmd->command_buffer );
 
 	VK_CHECK( qvkEndCommandBuffer( vk.cmd->command_buffer ) );
@@ -12047,7 +12060,9 @@ void vk_end_frame( void )
 	submit_info.pNext = NULL;
 	submit_info.commandBufferCount = 1;
 	submit_info.pCommandBuffers = &vk.cmd->command_buffer;
-	if ( !ri.CL_IsMinimized() ) {
+	// Window state can change after acquire. Wait and signal for the image
+	// actually owned by this frame so presentation consumes the same signal.
+	if ( vk.cmd->swapchain_image_acquired ) {
 #ifdef USE_UPLOAD_QUEUE
 		if ( vk.image_uploaded != VK_NULL_HANDLE ) {
 			waits[0] = vk.cmd->image_acquired;
@@ -12111,7 +12126,7 @@ void vk_present_frame( void )
 	VkPresentInfoKHR present_info;
 	VkResult res;
 
-	if ( ri.CL_IsMinimized() || !vk.cmd->swapchain_image_acquired ) {
+	if ( !vk.cmd->swapchain_image_acquired ) {
 		return;
 	}
 
@@ -12140,12 +12155,7 @@ void vk_present_frame( void )
 			// swapchain re-creation needed
 			vk_restart_swapchain( __func__, res );
 			return;
-		case VK_ERROR_DEVICE_LOST:
-			// we can ignore that
-			ri.Printf( PRINT_DEVELOPER, "vkQueuePresentKHR: device lost\n" );
-			break;
 		default:
-			// or we don't
 			ri.Error( ERR_FATAL, "vkQueuePresentKHR returned %s", vk_result_string( res ) );
 	}
 

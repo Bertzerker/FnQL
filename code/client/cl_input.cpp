@@ -760,6 +760,8 @@ void CL_MouseAbsoluteEvent( int x, int y ) {
 		}
 	} else if ( Key_GetCatcher() & KEYCATCH_CGAME ) {
 		if ( cgvm ) {
+			cls.menuPointerX = x;
+			cls.menuPointerY = y;
 			CL_ProjectDrawableToRetailModule( cgvm, &x, &y );
 			VM_Call( cgvm, 2, CG_MOUSE_EVENT, x, y );
 		}

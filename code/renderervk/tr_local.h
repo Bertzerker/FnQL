@@ -191,6 +191,8 @@ typedef struct {
 #ifdef USE_LEGACY_DLIGHTS
 	int			needDlights;	// 1 for bmodels that touch a dlight
 #endif
+	const float *iqmCorrections;
+	int iqmCorrectionJoints;
 	qboolean	lightingCalculated;
 	vec3_t		lightDir;		// normalized direction towards light
 	vec3_t		ambientLight;	// color normalized to 0-255
@@ -1684,6 +1686,7 @@ typedef struct model_s {
 	bmodel_t	*bmodel;		// only if type == MOD_BRUSH
 	md3Header_t	*md3[MD3_MAX_LODS];	// only if type == MOD_MESH
 	void	*modelData;			// only if type == (MOD_MDR | MOD_IQM)
+	iqmData_t *pointShadowIQM;	// optional skinned geometry for point-light depth passes
 
 	int			 numLods;
 } model_t;
@@ -2697,6 +2700,7 @@ void R_InitNextFrame( void );
 
 void RE_ClearScene( void );
 void RE_AddRefEntityToScene( const refEntity_t *ent, qboolean intShaderTime );
+qboolean RE_AddIQMWithCorrections( const refEntity_t *ent, int count, const float *matrices );
 void RE_AddPolyToScene( qhandle_t hShader , int numVerts, const polyVert_t *verts, int num );
 void RE_AddLightToScene( const vec3_t org, float intensity, float r, float g, float b );
 void RE_AddAdditiveLightToScene( const vec3_t org, float intensity, float r, float g, float b );
@@ -2915,6 +2919,8 @@ typedef struct {
 #endif
 
 	trRefEntity_t	entities[MAX_REFENTITIES];
+	int iqmCorrectionCount;
+	float iqmCorrections[192][64][12];
 	srfPoly_t	*polys;//[MAX_POLYS];
 	polyVert_t	*polyVerts;//[MAX_POLYVERTS];
 	renderCommandList_t	commands;

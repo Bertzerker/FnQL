@@ -253,8 +253,16 @@ void RefreshStatus( svPlatformCapability_t capability ) {
 	svPlatformServiceStatus_t &status = serviceStatus[static_cast<std::size_t>( capability )];
 	status = fallbackServiceStatus[static_cast<std::size_t>( capability )];
 	const uint64_t required = RequiredCapability( capability );
-	const qboolean available = required && ( FNQL_Steam_Capabilities() & required )
+	qboolean available = required && ( FNQL_Steam_Capabilities() & required )
 		? qtrue : qfalse;
+	if ( available && capability == SV_PLATFORM_CAPABILITY_AUTH && !com_dedicated->integer ) {
+		// A client-only provider can issue tickets without validating guests on a listen server.
+		fnqlSteamStatus_t owner{};
+		owner.size = sizeof( owner );
+		if ( FNQL_Steam_GetStatus( &owner ) && owner.initialized_roles == FNQL_STEAM_ROLE_CLIENT ) {
+			available = qfalse;
+		}
+	}
 	status.available = available;
 	if ( available ) {
 		status.provider = "FnQL-Steam external provider";

@@ -40,6 +40,7 @@ extern "C" {
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <vector>
 #include <cstdlib>
 #include <cstring>
 #include <limits.h>
@@ -2865,6 +2866,34 @@ static void CL_ReferencedPK3List_f( void ) {
 CL_Configstrings_f
 ==================
 */
+// Native AfterLive settings can bind directly to every editable preference
+// registered by the running renderer, including ones added by a newer module.
+static void CL_PublishRendererSettings(void) {
+	static std::vector<const char *> names;
+	names.clear();
+	Cvar_CommandCompletion([](const char *name) {
+		if (Q_stricmpn(name, "r_", 2)) return;
+		unsigned flags = Cvar_Flags(name);
+		if ((flags & CVAR_ARCHIVE) &&
+			!(flags & (CVAR_PRIVATE | CVAR_PROTECTED | CVAR_ROM | CVAR_INIT | CVAR_CHEAT |
+				CVAR_DEVELOPER | CVAR_USER_CREATED | CVAR_SYSTEMINFO | CVAR_SERVERINFO)))
+			names.push_back(name);
+	});
+	std::sort(names.begin(), names.end(), [](const char *a, const char *b) { return Q_stricmp(a, b) < 0; });
+	Cvar_Get("ui_fnqlRendererCount", "0", CVAR_ROM);
+	Cvar_SetIntegerValue("ui_fnqlRendererCount", static_cast<int>(names.size()));
+	for (size_t first = 0; first < names.size(); first += 16) {
+		char group[MAX_STRING_CHARS] = {};
+		for (size_t i = first; i < std::min(first + 16, names.size()); i++) {
+			Q_strcat(group, sizeof(group), names[i]);
+			Q_strcat(group, sizeof(group), " ");
+		}
+		const char *key = va("ui_fnqlRendererGroup%d", static_cast<int>(first / 16));
+		Cvar_Get(key, "", CVAR_ROM);
+		Cvar_Set(key, group);
+	}
+}
+
 static void CL_Configstrings_f( void ) {
 	int		i;
 	int		ofs;
@@ -4565,6 +4594,7 @@ static void CL_InitRenderer( void ) {
 
 	// this sets up the renderer and calls R_Init
 	re.BeginRegistration( &cls.glconfig );
+	CL_PublishRendererSettings();
 	cl_windowModeChange = qfalse;
 
 	// Publish the renderer/platform state under the retail QL names consumed by
@@ -4597,6 +4627,8 @@ static void CL_InitRenderer( void ) {
 	cls.consoleShader = re.RegisterShader( "fnql/console" );
 	cls.cursorShader = re.RegisterShaderNoMip( "menu/art/3_cursor2" );
 	cls.menuCursorShader = re.RegisterShaderNoMip( "ui/assets/3_cursor3" );
+	cls.menuPointerX = cls.glconfig.vidWidth / 2;
+	cls.menuPointerY = cls.glconfig.vidHeight / 2;
 
 	// Rebuild every client-owned canvas from the renderer's actual drawable
 	// dimensions. This must precede console reflow: centred console extents use

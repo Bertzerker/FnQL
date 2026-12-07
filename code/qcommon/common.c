@@ -2262,6 +2262,7 @@ Com_InitHunkMemory
 */
 static void Com_InitHunkMemory( void ) {
 	cvar_t	*cv;
+	const char *defaultMegs = XSTRING( DEF_COMHUNKMEGS );
 
 	// make sure the file system has allocated and "not" freed any temp blocks
 	// this allows the config and product id files ( journal files too ) to be loaded
@@ -2272,7 +2273,13 @@ static void Com_InitHunkMemory( void ) {
 	}
 
 	// allocate the stack based hunk allocator
-	cv = Cvar_Get( "com_hunkMegs", XSTRING( DEF_COMHUNKMEGS ), CVAR_LATCH | CVAR_ARCHIVE );
+#ifndef DEDICATED
+	// AfterLive keeps the map and all champion preview rigs resident together.
+	if ( sizeof( void * ) == 8 && !Q_stricmp( Cvar_VariableString( "fs_game" ), "afterlive" ) ) {
+		defaultMegs = "768";
+	}
+#endif
+	cv = Cvar_Get( "com_hunkMegs", defaultMegs, CVAR_LATCH | CVAR_ARCHIVE );
 	Cvar_CheckRange( cv, XSTRING( MIN_COMHUNKMEGS ), NULL, CV_INTEGER );
 	Cvar_SetDescription( cv, "The size of the hunk memory segment." );
 

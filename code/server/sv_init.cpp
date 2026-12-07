@@ -24,8 +24,38 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include <array>
 #include <cstring>
+#include <sstream>
+#include <string>
+#include <unordered_set>
 
 namespace {
+
+// The UDP download handler authorizes requests against sv_referencedPakNames.
+// Keep that list and the checksums advertised to joining clients in lockstep.
+void SV_SetDownloadReferences( const char *names, const char *checksums ) {
+	const char *filter = Cvar_VariableString( "sv_downloadPakNames" );
+	if ( !*filter ) {
+		Cvar_Set( "sv_referencedPakNames", names );
+		Cvar_Set( "sv_referencedPaks", checksums );
+		return;
+	}
+
+	std::istringstream configured( filter ), packages( names ), sums( checksums );
+	std::unordered_set<std::string> allowed;
+	std::string name, checksum, selectedNames, selectedSums;
+	while ( configured >> name ) allowed.insert( name );
+	while ( packages >> name && sums >> checksum ) {
+		if ( !allowed.count( name ) ) continue;
+		if ( !selectedNames.empty() ) {
+			selectedNames += ' ';
+			selectedSums += ' ';
+		}
+		selectedNames += name;
+		selectedSums += checksum;
+	}
+	Cvar_Set( "sv_referencedPakNames", selectedNames.c_str() );
+	Cvar_Set( "sv_referencedPaks", selectedSums.c_str() );
+}
 
 struct QLCvarConfigstringChannel {
 	int cvarFlag;
@@ -730,10 +760,7 @@ void SV_SpawnServer( const char *mapname, qboolean killBots ) {
 		// rebuild referenced paks list
 		p = FS_ReferencedPakNames();
 	}
-	Cvar_Set( "sv_referencedPakNames", p );
-
-	p = FS_ReferencedPakChecksums();
-	Cvar_Set( "sv_referencedPaks", p );
+	SV_SetDownloadReferences( p, FS_ReferencedPakChecksums() );
 
 	Cvar_Set( "sv_paks", "" );
 	Cvar_Set( "sv_pakNames", "" ); // not used on client-side
@@ -972,6 +999,8 @@ void SV_Init( void )
 	Cvar_Get ("nextmap", "", CVAR_TEMP );
 
 	sv_allowDownload = Cvar_Get ("sv_allowDownload", "1", CVAR_SERVERINFO);
+	Cvar_SetDescription( Cvar_Get( "sv_downloadPakNames", "", CVAR_LATCH ),
+		"Limit download references to these space-separated game/package names (without extensions). Empty uses standard references." );
 	Cvar_SetDescription( sv_allowDownload, "Toggle the ability for clients to download files maps etc. from server." );
 	Cvar_Get ("sv_dlURL", "", CVAR_SERVERINFO | CVAR_ARCHIVE);
 
