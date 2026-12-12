@@ -512,6 +512,8 @@ static void R_PerformanceCounters( void ) {
 				backEnd.pc.c_csmShadowAtlasMsec,
 				backEnd.pc.c_csmShadowReceiverWorldSurfaces,
 				backEnd.pc.c_csmShadowReceiverEntitySurfaces );
+			ri.Printf( PRINT_ALL, "csm bsp hits:%i misses:%i drawn:%i\n",
+				backEnd.pc.c_csmWorldHits, backEnd.pc.c_csmWorldMisses, backEnd.pc.c_csmWorldSurfaces );
 			R_PrintCSMCascadeDebug( csm, "glx", qfalse, qfalse, qfalse, qfalse );
 		} else if ( tr.pc.c_csmSkippedNoWorldRef ) {
 			ri.Printf( PRINT_ALL, "csm plan cascades:0 skip no-world\n" );
@@ -559,7 +561,10 @@ static void R_IssueRenderCommands( void ) {
 
 	if ( backEnd.screenshotMask == 0 && !backEnd.levelshotPending &&
 		!backEnd.screenshotCubeActive && !backEnd.screenshotCubeFrontPending ) {
-		if ( ri.CL_IsMinimized() )
+		// A windowless benchmark has no visible native surface. Keep rendering
+		// its offscreen frames so cached shadows are exercised between captures.
+		if ( ri.CL_IsMinimized() && !( ri.Cvar_VariableIntegerValue( "com_headless" ) == 2 &&
+			ri.Cvar_VariableIntegerValue( "r_headlessBenchmark" ) ) )
 			return; // skip backend when minimized
 		if ( backEnd.throttle )
 			return; // or throttled on demand

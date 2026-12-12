@@ -46,6 +46,7 @@ static qboolean underwaterCompositorActiveLogged = qfalse;
 static qboolean dlightShadowProgramsCompiled = qfalse;
 static qboolean csmShadowProgramsCompiled = qfalse;
 static qboolean dlightShadowCasterVPCompiled = qfalse;
+static qboolean csmCasterVPCompiled = qfalse;
 #ifdef RENDERER_GLX
 typedef void (APIENTRY *PFNGLXCSMUSEPROGRAMPROC)( GLuint program );
 static PFNGLXCSMUSEPROGRAMPROC glxCsmUseProgram;
@@ -101,6 +102,7 @@ static GLuint spotShadowAtlasFbo;
 static spotShadowAtlasLayout_t spotShadowAtlasLayout;
 static GLuint csmShadowAtlasTexture;
 static GLuint csmShadowAtlasFbo;
+static GLuint csmWorldDepth, csmWorldFbo;
 static csmShadowAtlasLayout_t csmShadowAtlasLayout;
 static qboolean csmShadowAtlasCreateFailed;
 static qboolean depthFadeCopied;
@@ -1526,6 +1528,32 @@ qboolean ARB_DlightShadowCasterVBOBegin( const vec3_t lightOrigin )
 	return qtrue;
 }
 
+qboolean ARB_DrawCSMCaster( void )
+{
+	int i;
+	const float *direction = tr.csm.lightDirection;
+	if ( !r_csmFastPath->integer || !programCompiled || !csmCasterVPCompiled ) {
+		return qfalse;
+	}
+	GL_State( GLS_DEPTHMASK_TRUE );
+	GL_Cull( CT_TWO_SIDED );
+	GL_ClientState( 1, CLS_NONE );
+	GL_ClientState( 0, CLS_NORMAL_ARRAY );
+	qglVertexPointer( 3, GL_FLOAT, sizeof( tess.xyz[0] ), tess.xyz );
+	qglNormalPointer( GL_FLOAT, sizeof( tess.normal[0] ), tess.normal );
+	ARB_ProgramEnableExt( programs[ CSM_CASTER_VERTEX ], 0 );
+	qglProgramLocalParameter4fARB( GL_VERTEX_PROGRAM_ARB, 0,
+		-direction[0], -direction[1], -direction[2], R_ShadowClampCasterNormalBias( r_csmCasterNormalBias->value ) );
+	for ( i = 0; i < 3; ++i ) {
+		const float *axis = backEnd.or.axis[i];
+		qglProgramLocalParameter4fARB( GL_VERTEX_PROGRAM_ARB, i + 1, axis[0], axis[1], axis[2], 0 );
+	}
+	R_DrawElements( tess.numIndexes, tess.indexes );
+	GL_ProgramDisable();
+	GL_ClientState( 0, CLS_NONE );
+	return qtrue;
+}
+
 void ARB_DlightShadowCasterVBOEnd( void )
 {
 	GL_ProgramDisable();
@@ -1550,6 +1578,7 @@ void ARB_CSMShadowPass( void )
 	vec4_t axisX, axisY, axisZ;
 	vec4_t invExtents;
 	vec4_t splitAtlas;
+	float inner, fadeStart;
 	vec4_t shadowColor;
 	float filterInner, filterOuter;
 	float extentX, extentY, extentZ;
@@ -1610,8 +1639,10 @@ void ARB_CSMShadowPass( void )
 	invExtents[2] = 1.0f / extentZ;
 	invExtents[3] = R_ShadowClampReceiverBias( tr.csm.receiverBias ) / extentX;
 
-	splitAtlas[0] = cascade->splitNear;
-	splitAtlas[1] = cascade->splitFar;
+	inner = R_CSMReceiverNear( cascade, cascadeIndex );
+	fadeStart = cascade->splitFar * CSM_FADE_START;
+	splitAtlas[0] = inner * inner;
+	splitAtlas[1] = cascade->splitFar * cascade->splitFar;
 	splitAtlas[2] = (float)( cascadeIndex * cascadeSize ) / (float)atlasWidth;
 	splitAtlas[3] = (float)cascadeSize / (float)atlasWidth;
 
@@ -1636,9 +1667,10 @@ void ARB_CSMShadowPass( void )
 	qglProgramLocalParameter4fvARB( GL_VERTEX_PROGRAM_ARB, 1, modelY );
 	qglProgramLocalParameter4fvARB( GL_VERTEX_PROGRAM_ARB, 2, modelZ );
 	qglProgramLocalParameter4fARB( GL_VERTEX_PROGRAM_ARB, 3,
-		backEnd.viewParms.or.axis[0][0], backEnd.viewParms.or.axis[0][1],
-		backEnd.viewParms.or.axis[0][2],
-		-DotProduct( backEnd.viewParms.or.origin, backEnd.viewParms.or.axis[0] ) );
+		backEnd.viewParms.or.origin[0], backEnd.viewParms.or.origin[1], backEnd.viewParms.or.origin[2], 0 );
+	qglProgramLocalParameter4fARB( GL_FRAGMENT_PROGRAM_ARB, 7,
+		cascadeIndex ? 1.0f / ( cascade->splitNear * cascade->splitNear - splitAtlas[0] ) : 1.0f,
+		1.0f / ( splitAtlas[1] - fadeStart * fadeStart ), 0, 0 );
 
 	qglProgramLocalParameter4fvARB( GL_FRAGMENT_PROGRAM_ARB, 0, axisX );
 	qglProgramLocalParameter4fvARB( GL_FRAGMENT_PROGRAM_ARB, 1, axisY );
@@ -1952,6 +1984,39 @@ static const char *dlightVP = {
 	"END \n"
 };
 
+// Directional counterpart of RB_ApplyDlightShadowCasterNormalBias.
+// Measure the normal in world space (including scaled entity axes) but
+// displace the original local vertex before applying its model-view matrix.
+static const char *csmCasterVP = {
+	"!!ARBvp1.0 \n"
+	"PARAM mvp[4] = { state.matrix.mvp }; \n"
+	"PARAM sun = program.local[0]; \n"
+	"TEMP n, d, pos; \n"
+	"MUL n.xyz, program.local[1], vertex.normal.x; \n"
+	"MAD n.xyz, program.local[2], vertex.normal.y, n; \n"
+	"MAD n.xyz, program.local[3], vertex.normal.z, n; \n"
+	"DP3 n.w, n, n; \n"
+	"MAX n.w, n.w, 1.0e-20; \n"
+	"RSQ n.w, n.w; \n"
+	"MUL n.xyz, n, n.w; \n"
+	"DP3 d.x, n, sun; \n"
+	"ABS d.y, d.x; \n"
+	"MIN d.y, d.y, 1.0; \n"
+	"MAD d.z, -d.y, 0.5, 0.75; \n"
+	"MUL d.z, d.z, sun.w; \n"
+	"SLT d.w, d.x, 0.0; \n"
+	"MAD d.w, d.w, -2.0, 1.0; \n"
+	"MUL d.z, d.z, d.w; \n"
+	"MUL d.z, d.z, n.w; \n"
+	"MAD pos.xyz, vertex.normal, d.z, vertex.position; \n"
+	"MOV pos.w, 1.0; \n"
+	"DP4 result.position.x, mvp[0], pos; \n"
+	"DP4 result.position.y, mvp[1], pos; \n"
+	"DP4 result.position.z, mvp[2], pos; \n"
+	"DP4 result.position.w, mvp[3], pos; \n"
+	"END \n"
+};
+
 /*
 Depth-only caster program for the VBO shadow-caster fast path. Reproduces
 RB_ApplyDlightShadowCasterNormalBias() for point/spot lights on the GPU:
@@ -2001,11 +2066,11 @@ static const char *csmShadowVP = {
 	"PARAM modelX = program.local[0]; \n"
 	"PARAM modelY = program.local[1]; \n"
 	"PARAM modelZ = program.local[2]; \n"
-	"PARAM viewForward = program.local[3]; \n"
+	"PARAM eye = program.local[3]; \n"
 	"TEMP localPos; \n"
 	"TEMP worldPos; \n"
 	"OUTPUT world = result.texcoord[0]; \n"
-	"OUTPUT viewDist = result.texcoord[1]; \n"
+	"OUTPUT eyeDelta = result.texcoord[1]; \n"
 	"MOV localPos, vertex.position; \n"
 	"MOV localPos.w, 1.0; \n"
 	"DP4 worldPos.x, modelX, localPos; \n"
@@ -2013,7 +2078,7 @@ static const char *csmShadowVP = {
 	"DP4 worldPos.z, modelZ, localPos; \n"
 	"MOV worldPos.w, 1.0; \n"
 	"MOV world, worldPos; \n"
-	"DP4 viewDist.x, viewForward, worldPos; \n"
+	"SUB eyeDelta, worldPos, eye; \n"
 	"END \n"
 };
 
@@ -2024,6 +2089,7 @@ static const char *csmShadowFP = {
 	"PARAM axisZ = program.local[2]; \n"
 	"PARAM invExtents = program.local[3]; \n"
 	"PARAM splitAtlas = program.local[4]; \n"
+	"PARAM invFade = program.local[7]; \n"
 	"PARAM shadowColor = program.local[5]; \n"
 	"PARAM atlas = program.local[6]; \n"
 	"PARAM one = { 1.0, 1.0, 1.0, 1.0 }; \n"
@@ -2064,9 +2130,12 @@ static const char *csmShadowFP = {
 	"MUL mask.x, mask.x, mask.y; \n"
 	"SGE mask.y, one.x, lightCoord.x; \n"
 	"MUL mask.x, mask.x, mask.y; \n"
-	"SGE mask.y, fragment.texcoord[1].x, splitAtlas.x; \n"
-	"MUL mask.x, mask.x, mask.y; \n"
-	"SGE mask.y, splitAtlas.y, fragment.texcoord[1].x; \n"
+	"DP3 mask.z, fragment.texcoord[1], fragment.texcoord[1]; \n"
+	"SUB mask.y, mask.z, splitAtlas.x; \n"
+	"SUB mask.z, splitAtlas.y, mask.z; \n"
+	"MUL_SAT mask.yz, mask, invFade.xxyx; \n"
+	"MIN mask.w, mask.y, mask.z; \n"
+	"SLT mask.y, zero.x, mask.w; \n"
 	"MUL mask.x, mask.x, mask.y; \n"
 	"SUB kill.x, mask.x, half.x; \n"
 	"KIL kill.x; \n"
@@ -2111,6 +2180,12 @@ static const char *csmShadowFP = {
 	"SLT occ.w, sample.x, receiver.x; \n"
 	"DP4 occ.x, occ, { 0.25, 0.25, 0.25, 0.25 }; \n"
 	"MAD factor.xyz, -occ.x, shadowColor, one; \n"
+	// The passes multiply into the framebuffer. Complementary exponents
+	// preserve constant occlusion in the overlap instead of making a seam.
+	"MAX factor.xyz, factor, 0.0001; \n"
+	"POW factor.x, factor.x, mask.w; \n"
+	"POW factor.y, factor.y, mask.w; \n"
+	"POW factor.z, factor.z, mask.w; \n"
 	"MOV factor.w, one.x; \n"
 	"MOV result.color, factor; \n"
 	"END \n"
@@ -3613,6 +3688,11 @@ qboolean ARB_UpdatePrograms( void )
 	}
 
 	// optional: the caster loops fall back to CPU tessellation when absent
+	csmCasterVPCompiled = ARB_CompileProgramInternal( Vertex,
+		csmCasterVP, programs[ CSM_CASTER_VERTEX ], qfalse );
+	if ( !csmCasterVPCompiled ) {
+		ri.Printf( PRINT_WARNING, "CSM caster program unavailable, using CPU bias\n" );
+	}
 	dlightShadowCasterVPCompiled = ARB_CompileProgramInternal( Vertex,
 		dlightShadowCasterVP, programs[ DLIGHT_SHADOW_CASTER_VERTEX ], qfalse );
 #endif // USE_PMLIGHT
@@ -3848,6 +3928,15 @@ static void FBO_CleanSpotShadowAtlas( void )
 
 static void FBO_CleanCSMShadowAtlas( void )
 {
+	if ( csmWorldFbo ) {
+		FBO_Bind( GL_FRAMEBUFFER, 0 );
+		qglDeleteFramebuffers( 1, &csmWorldFbo );
+		csmWorldFbo = 0;
+	}
+	if ( csmWorldDepth ) {
+		qglDeleteRenderbuffers( 1, &csmWorldDepth );
+		csmWorldDepth = 0;
+	}
 	if ( csmShadowAtlasFbo )
 	{
 		FBO_Bind( GL_FRAMEBUFFER, 0 );
@@ -4080,6 +4169,46 @@ static qboolean FBO_CSMShadowAtlasWanted( csmShadowAtlasLayout_t *layout )
 #endif
 }
 
+// The static copy is never sampled. Match the live atlas depth format so
+// a GPU depth blit can restore one tile without any readback or filtering.
+static void FBO_CreateCSMWorld( int width, int height )
+{
+	if ( !qglBlitFramebuffer || !qglGenRenderbuffers ) {
+		return;
+	}
+	qglGenRenderbuffers( 1, &csmWorldDepth );
+	qglBindRenderbuffer( GL_RENDERBUFFER, csmWorldDepth );
+	qglRenderbufferStorage( GL_RENDERBUFFER, GL_DEPTH_COMPONENT32, width, height );
+	qglBindRenderbuffer( GL_RENDERBUFFER, 0 );
+	qglGenFramebuffers( 1, &csmWorldFbo );
+	FBO_Bind( GL_FRAMEBUFFER, csmWorldFbo );
+	qglFramebufferRenderbuffer( GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, csmWorldDepth );
+	qglDrawBuffer( GL_NONE );
+	qglReadBuffer( GL_NONE );
+	if ( qglCheckFramebufferStatus( GL_FRAMEBUFFER ) != GL_FRAMEBUFFER_COMPLETE ) {
+		FBO_Bind( GL_FRAMEBUFFER, csmShadowAtlasFbo );
+		qglDeleteFramebuffers( 1, &csmWorldFbo );
+		qglDeleteRenderbuffers( 1, &csmWorldDepth );
+		csmWorldFbo = csmWorldDepth = 0;
+		ri.Printf( PRINT_WARNING, "CSM static depth unavailable, using full atlas redraw\n" );
+	}
+}
+
+qboolean FBO_CSMWorldAvailable( void )
+{
+	return csmWorldFbo && csmWorldDepth ? qtrue : qfalse;
+}
+
+void FBO_CopyCSMWorldTile( int index, qboolean restore )
+{
+	const int size = csmShadowAtlasLayout.cascadeSize;
+	const int x = index * size;
+	// RB_SetCSMShadowView has already set the scissor for this tile.
+	FBO_Bind( restore ? GL_READ_FRAMEBUFFER : GL_DRAW_FRAMEBUFFER, csmWorldFbo );
+	qglBlitFramebuffer( x, 0, x + size, size, x, 0, x + size, size, GL_DEPTH_BUFFER_BIT, GL_NEAREST );
+	FBO_Bind( GL_FRAMEBUFFER, csmShadowAtlasFbo );
+}
+
 static qboolean FBO_CreateCSMShadowAtlas( void )
 {
 	csmShadowAtlasLayout_t layout;
@@ -4122,6 +4251,7 @@ static qboolean FBO_CreateCSMShadowAtlas( void )
 
 	qglClear( GL_DEPTH_BUFFER_BIT );
 	csmShadowAtlasLayout = layout;
+	FBO_CreateCSMWorld( layout.width, layout.height );
 	FBO_InvalidateCSMShadowAtlasGeneration();
 	FBO_Bind( GL_FRAMEBUFFER, 0 );
 	qglDrawBuffer( GL_BACK );

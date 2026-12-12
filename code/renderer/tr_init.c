@@ -139,6 +139,8 @@ cvar_t	*r_surfaceLightProxyShadows;
 cvar_t	*r_surfaceLightProxyShadowMaxLights;
 cvar_t	*r_surfaceLightProxyDebug;
 cvar_t	*r_csmShadows;
+cvar_t	*r_csmWorldCache;
+cvar_t	*r_csmFastPath;
 cvar_t	*r_csmCascadeCount;
 cvar_t	*r_csmMaxDistance;
 cvar_t	*r_csmSplitLambda;
@@ -2919,6 +2921,12 @@ static void R_Register( void )
 	ri.Cvar_SetDescription( r_surfaceLightProxyDebug, "Prints surfacelight proxy build and promotion counters." );
 	ri.Cvar_SetGroup( r_surfaceLightProxyDebug, CVG_RENDERER );
 	r_csmShadows = ri.Cvar_Get( "r_csmShadows", "0", CVAR_ARCHIVE_ND | CVAR_LATCH );
+	r_csmFastPath = ri.Cvar_Get( "r_csmFastPath", "1", CVAR_TEMP );
+	ri.Cvar_CheckRange( r_csmFastPath, "0", "1", CV_INTEGER );
+	ri.Cvar_SetDescription( r_csmFastPath, "Use GPU sun depth bias and skip IQM receivers outside their cascade." );
+	r_csmWorldCache = ri.Cvar_Get( "r_csmWorldCache", "1", CVAR_ARCHIVE_ND );
+	ri.Cvar_CheckRange( r_csmWorldCache, "0", "1", CV_INTEGER );
+	ri.Cvar_SetDescription( r_csmWorldCache, "Reuse static BSP sun depth per cascade before drawing moving shadow casters." );
 	ri.Cvar_CheckRange( r_csmShadows, "0", "1", CV_INTEGER );
 	ri.Cvar_SetDescription( r_csmShadows, "Enables sky-sun cascaded shadow maps for opaque world geometry, entity models, and brush models." );
 	ri.Cvar_SetGroup( r_csmShadows, CVG_RENDERER );
@@ -3261,6 +3269,7 @@ static void R_Register( void )
 	ri.Cvar_SetDescription( r_flareCoeff, "Coefficient for the light flare intensity falloff function. Requires \\r_flares 1 or 2." );
 
 	r_skipBackEnd = ri.Cvar_Get ("r_skipBackEnd", "0", CVAR_CHEAT);
+	ri.Cvar_Get( "r_headlessBenchmark", "0", CVAR_TEMP );
 	ri.Cvar_SetDescription( r_skipBackEnd, "Skips loading rendering backend." );
 
 	r_lodscale = ri.Cvar_Get( "r_lodscale", "5", CVAR_CHEAT );

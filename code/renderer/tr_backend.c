@@ -1981,8 +1981,8 @@ static qboolean RB_DlightShadowIQMBounds( const srfIQModel_t *surface, vec3_t mi
 		return qfalse;
 	}
 
-	oldFrame = ent->e.oldframe;
-	newFrame = ent->e.frame;
+	oldFrame = data->num_frames ? ent->e.oldframe : 0;
+	newFrame = data->num_frames ? ent->e.frame : 0;
 	if ( oldFrame < 0 || newFrame < 0 ) {
 		return qfalse;
 	}
@@ -2423,6 +2423,21 @@ typedef struct {
 
 static csmShadowCache_t rb_csmShadowCache;
 
+typedef struct {
+	uint64_t signature;
+	unsigned int generation;
+	int surfaces;
+} csmWorldTile_t;
+
+static csmWorldTile_t rb_csmWorldTiles[CSM_MAX_CASCADES];
+
+void RB_InvalidateCSMWorld( void )
+{
+	// BSP allocations may reuse addresses after a map change.
+	rb_csmShadowCache.valid = qfalse;
+	Com_Memset( rb_csmWorldTiles, 0, sizeof( rb_csmWorldTiles ) );
+}
+
 static qboolean RB_CSMShadowEntityAllowed( int entityNum )
 {
 	const trRefEntity_t *ent;
@@ -2574,6 +2589,18 @@ static float RB_CSMShadowCacheQuantizeDepth( float value, float texelSize )
 	return floorf( value / texelSize );
 }
 
+static unsigned int RB_CSMDepthSettings( void )
+{
+	unsigned int hash = RB_DlightShadowCacheHashUInt( 2166136261U, r_nocull->integer );
+	hash = RB_DlightShadowCacheHashFloat( hash, r_lodCurveError->value );
+	hash = RB_DlightShadowCacheHashUInt( hash, r_csmFastPath->integer );
+	hash = RB_DlightShadowCacheHashUInt( hash, r_drawworld->integer );
+	hash = RB_DlightShadowCacheHashUInt( hash, r_nocurves->integer );
+	hash = RB_DlightShadowCacheHashFloat( hash, tr.csm.casterSlopeBias );
+	hash = RB_DlightShadowCacheHashFloat( hash, tr.csm.casterDepthBias );
+	return RB_DlightShadowCacheHashFloat( hash, tr.csm.casterNormalBias );
+}
+
 static qboolean RB_CSMShadowCacheSignature( drawSurf_t *drawSurfs, int numDrawSurfs,
 	unsigned int *signature )
 {
@@ -2584,16 +2611,14 @@ static qboolean RB_CSMShadowCacheSignature( drawSurf_t *drawSurfs, int numDrawSu
 		return qfalse;
 	}
 
-	hash = 2166136261U;
+	hash = RB_CSMDepthSettings();
 	hash = RB_DlightShadowCacheHashUInt( hash, (unsigned int)tr.csm.cascadeCount );
 	hash = RB_DlightShadowCacheHashUInt( hash, (unsigned int)tr.csm.resolution );
 	for ( i = 0; i < tr.csm.cascadeCount; i++ ) {
 		const csmCascadePlan_t *cascade = &tr.csm.cascades[i];
 
-		/* R_CSMPlanCascade leaves the light-depth bounds unsnapped, so they
-		   drift with every camera move; hash them at texel granularity so
-		   sub-texel drift still reuses the cached atlas. The doubled depth
-		   extent keeps that <1 texel of staleness harmless to receivers. */
+		// Normal BSP views use a fixed depth interval. For the fallback
+		// without a world model retain the previous sub-texel tolerance.
 		hash = RB_DlightShadowCacheHashFloat( hash,
 			RB_CSMShadowCacheQuantizeDepth( cascade->bounds[0][0], cascade->texelSize ) );
 		hash = RB_DlightShadowCacheHashFloat( hash,
@@ -2633,6 +2658,10 @@ static qboolean RB_CSMShadowCacheSignature( drawSurf_t *drawSurfs, int numDrawSu
 		hash = RB_DlightShadowCacheHashUInt( hash, (unsigned int)entityNum );
 		if ( entityNum != REFENTITYNUM_WORLD ) {
 			ent = &backEnd.refdef.entities[entityNum];
+			// Procedural joint corrections may change even at a fixed frame.
+			if ( ent->iqmCorrections ) {
+				return qfalse;
+			}
 			hash = RB_DlightShadowCacheHashUInt( hash, (unsigned int)ent->e.hModel );
 			hash = RB_DlightShadowCacheHashUInt( hash, (unsigned int)ent->e.frame );
 			hash = RB_DlightShadowCacheHashUInt( hash, (unsigned int)ent->e.oldframe );
@@ -2760,8 +2789,65 @@ static void RB_SetCSMShadowEntity( int entityNum, const viewParms_t *viewParms, 
 	qglLoadMatrixf( backEnd.or.modelMatrix );
 }
 
+static qboolean RB_CSMStaticSurface( int entityNum, const shader_t *shader, surfaceType_t type )
+{
+	return entityNum == REFENTITYNUM_WORLD && !shader->numDeforms &&
+		( type == SF_FACE || type == SF_GRID || type == SF_TRIANGLES );
+}
+
+// Only BSP submodel zero is fixed. The camera draw list excludes surfaces
+// behind the viewer, back faces and entire invisible leaves, all of which
+// can block sunlight. Use it for receivers, never for fixed world depth.
+static int RB_RenderCSMWorld( const bmodel_t *world, const csmCascadePlan_t *cascade, double originalTime )
+{
+	int i, count = 0;
+
+	if ( !r_drawworld->integer ) {
+		return 0;
+	}
+	RB_SetCSMShadowEntity( REFENTITYNUM_WORLD, &backEnd.viewParms, originalTime );
+	for ( i = 0; i < world->numSurfaces; ++i ) {
+		const msurface_t *surf = world->firstSurface + i;
+		if ( !RB_CSMShadowSurfaceAllowed( surf->shader, surf->data ) ||
+			!RB_CSMStaticSurface( REFENTITYNUM_WORLD, surf->shader, *surf->data ) ||
+			( *surf->data == SF_GRID && r_nocurves->integer ) ||
+			RB_CSMShadowSurfaceCulledForCascade( surf->data, &backEnd.or, cascade ) ) {
+			continue;
+		}
+		if ( !count ) {
+			RB_BeginSurface( tr.defaultShader, 0 );
+			tess.allowVBO = qfalse;
+			tess.csmCasterPass = qtrue;
+		}
+		rb_surfaceTable[ *surf->data ]( surf->data );
+		++count;
+	}
+	if ( count ) {
+		RB_EndSurface();
+		tess.csmCasterPass = qfalse;
+	}
+	backEnd.pc.c_csmShadowAtlasSurfaces += count;
+	backEnd.pc.c_csmWorldSurfaces += count;
+	return count;
+}
+
+static uint64_t RB_CSMWorldTileKey( uint64_t key, const csmCascadePlan_t *cascade )
+{
+	int i, j;
+	// Depth must match the new moving pass exactly; a quantized depth
+	// interval could otherwise produce seams between a lift and its shaft.
+	for ( i = 0; i < 3; ++i ) {
+		key = RB_DlightShadowCacheHash64Float( key, cascade->bounds[0][i] );
+		key = RB_DlightShadowCacheHash64Float( key, cascade->bounds[1][i] );
+		for ( j = 0; j < 3; ++j ) {
+			key = RB_DlightShadowCacheHash64Float( key, cascade->axis[i][j] );
+		}
+	}
+	return key;
+}
+
 static int RB_RenderCSMShadowCascade( drawSurf_t *drawSurfs, int numDrawSurfs,
-	const csmCascadePlan_t *cascade, double originalTime )
+	const csmCascadePlan_t *cascade, double originalTime, qboolean separateWorld )
 {
 	orientationr_t casterOr;
 	int currentEntityNum;
@@ -2780,6 +2866,9 @@ static int RB_RenderCSMShadowCascade( drawSurf_t *drawSurfs, int numDrawSurfs,
 		R_DecomposeSort( drawSurf->sort, &entityNum, &shader, &fogNum, &dlighted );
 		if ( !RB_CSMShadowEntityAllowed( entityNum ) ||
 			!RB_CSMShadowSurfaceAllowed( shader, drawSurf->surface ) ) {
+			continue;
+		}
+		if ( separateWorld && RB_CSMStaticSurface( entityNum, shader, *drawSurf->surface ) ) {
 			continue;
 		}
 
@@ -2832,6 +2921,9 @@ static void RB_RenderCSMShadowAtlas( drawSurf_t *drawSurfs, int numDrawSurfs )
 #endif
 	unsigned int signature = 0;
 	unsigned int generation;
+	const bmodel_t *world;
+	uint64_t worldKey = 0;
+	qboolean split;
 	qboolean cacheable;
 	int startMsec;
 	int cascadeIndex;
@@ -2887,15 +2979,41 @@ static void RB_RenderCSMShadowAtlas( drawSurf_t *drawSurfs, int numDrawSurfs )
 	originalTime = backEnd.refdef.floatTime;
 	RB_SetCSMShadowCasterDepthBias( qtrue );
 	surfaces = 0;
+	world = tr.world && tr.world->numBmodels > 0 ? &tr.world->bmodels[0] : NULL;
+	split = world && r_csmWorldCache->integer && FBO_CSMWorldAvailable();
+	if ( split ) {
+		// The static list is immutable until RB_InvalidateCSMWorld at map load.
+		worldKey = RB_DlightShadowCacheHash64Ptr( 14695981039346656037ULL, world->firstSurface );
+		worldKey = RB_DlightShadowCacheHash64UInt( worldKey, RB_CSMDepthSettings() );
+	}
 
 	for ( cascadeIndex = 0; cascadeIndex < tr.csm.cascadeCount; cascadeIndex++ ) {
 		viewParms_t shadowParms;
+		const csmCascadePlan_t *cascade = &tr.csm.cascades[cascadeIndex];
 
 		RB_BuildCSMShadowView( cascadeIndex, &shadowParms );
 		RB_SetCSMShadowView( &shadowParms );
 		GL_State( GLS_DEFAULT );
+		if ( split ) {
+			csmWorldTile_t *tile = &rb_csmWorldTiles[cascadeIndex];
+			const uint64_t key = RB_CSMWorldTileKey( worldKey, cascade );
+			if ( tile->generation == generation && tile->signature == key ) {
+				FBO_CopyCSMWorldTile( cascadeIndex, qtrue );
+				backEnd.pc.c_csmWorldHits++;
+			} else {
+				tile->surfaces = RB_RenderCSMWorld( world, cascade, originalTime );
+				FBO_CopyCSMWorldTile( cascadeIndex, qfalse );
+				tile->signature = key;
+				tile->generation = generation;
+				backEnd.pc.c_csmWorldMisses++;
+			}
+			surfaces += tile->surfaces;
+		} else if ( world ) {
+			// Cache-off and unsupported depth blits must produce the same image.
+			surfaces += RB_RenderCSMWorld( world, cascade, originalTime );
+		}
 		surfaces += RB_RenderCSMShadowCascade( drawSurfs, numDrawSurfs,
-			&tr.csm.cascades[cascadeIndex], originalTime );
+			cascade, originalTime, world != NULL );
 	}
 
 	RB_SetCSMShadowCasterDepthBias( qfalse );
@@ -2922,6 +3040,38 @@ static void RB_RenderCSMShadowAtlas( drawSurf_t *drawSurfs, int numDrawSurfs )
 		rb_csmShadowCache.valid = qfalse;
 	}
 #endif
+}
+
+// Conservative distance interval of the transformed IQM box. Only receivers
+// use the radial split: geometry outside it can still cast into the split.
+static qboolean RB_CSMReceiverOutsideSplit( const surfaceType_t *surface, int index )
+{
+	const csmCascadePlan_t *cascade = &tr.csm.cascades[index];
+	const float inner = MAX( 0.0f, R_CSMReceiverNear( cascade, index ) - 1.0f );
+	const float outer = cascade->splitFar + 1.0f;
+	vec3_t mins, maxs, delta;
+	float minSq = 0.0f, maxSq = 0.0f;
+	int i, j;
+
+	// IQM frame bounds do not include procedural pose corrections.
+	if ( r_nocull->integer || *surface != SF_IQM || backEnd.currentEntity->iqmCorrections ||
+		!RB_DlightShadowIQMBounds( (const srfIQModel_t *)surface, mins, maxs ) ) {
+		return qfalse;
+	}
+	VectorSubtract( backEnd.or.origin, backEnd.viewParms.or.origin, delta );
+	for ( i = 0; i < 3; ++i ) {
+		float lo = delta[i], hi = delta[i], nearest, farthest;
+		for ( j = 0; j < 3; ++j ) {
+			const float axis = backEnd.or.axis[j][i];
+			lo += axis * ( axis < 0 ? maxs[j] : mins[j] );
+			hi += axis * ( axis < 0 ? mins[j] : maxs[j] );
+		}
+		nearest = MAX( 0.0f, MAX( lo, -hi ) );
+		farthest = MAX( fabsf( lo ), fabsf( hi ) );
+		minSq += nearest * nearest;
+		maxSq += farthest * farthest;
+	}
+	return maxSq < inner * inner || minSq > outer * outer;
 }
 
 static void RB_CSMShadowReceiverPass( drawSurf_t *drawSurfs, int numDrawSurfs )
@@ -2985,6 +3135,10 @@ static void RB_CSMShadowReceiverPass( drawSurf_t *drawSurfs, int numDrawSurfs )
 				currentEntityNum = entityNum;
 			}
 
+			if ( r_csmFastPath->integer && !shader->numDeforms &&
+				RB_CSMReceiverOutsideSplit( drawSurf->surface, cascadeIndex ) ) {
+				continue;
+			}
 			if ( entityNum == REFENTITYNUM_WORLD &&
 				RB_CSMShadowSurfaceCulledForCascade( drawSurf->surface, &backEnd.or, cascade ) ) {
 				continue;
