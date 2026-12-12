@@ -192,6 +192,34 @@ def check_glx_gpu_pass(failures: list[str]) -> None:
     require(public, "#define GLX_GPU_PASS_CSM_SHADOW 15", "GLX CSM GPU pass enum", failures)
     require(public, "#define GLX_GPU_PASS_COUNT 16", "GLX GPU pass count includes CSM", failures)
     require(profiler, 'return "csm-shadow-atlas";', "GLX CSM GPU pass name", failures)
+    arb = (ROOT / "code/renderer/tr_arb.c").read_text(encoding="utf-8")
+    bsp = (ROOT / "code/renderer/tr_bsp.c").read_text(encoding="utf-8")
+    shade = (ROOT / "code/renderer/tr_shade.c").read_text(encoding="utf-8")
+    require(bsp, "RB_InvalidateCSMWorld();", "map change resets both caches", failures)
+    require(backend, "entityNum == REFENTITYNUM_WORLD && !shader->numDeforms",
+            "exclude brush entities and deformed world geometry", failures)
+    world = section(backend, "static int RB_RenderCSMWorld(", "static uint64_t RB_CSMWorldTileKey(",
+                    "OpenGL static sun occluders", failures)
+    require(world, "world->firstSurface + i", "BSP surface enumeration", failures)
+    require(world, "RB_CSMShadowSurfaceCulledForCascade", "light-space culling", failures)
+    if "drawSurfs" in world or "vcVisible" in world:
+        failures.append("Sun occluders cannot depend on the camera's visible surface list")
+    require_order(render, [
+        "&tr.world->bmodels[0]",
+        "r_csmWorldCache->integer && FBO_CSMWorldAvailable()",
+        "RB_CSMWorldTileKey( worldKey, cascade )",
+        "tile->generation == generation && tile->signature == key",
+        "FBO_CopyCSMWorldTile( cascadeIndex, qtrue )",
+        "tile->surfaces = RB_RenderCSMWorld( world, cascade, originalTime )",
+        "FBO_CopyCSMWorldTile( cascadeIndex, qfalse )",
+        "surfaces += RB_RenderCSMWorld( world, cascade, originalTime )",
+        "cascade, originalTime, world != NULL",
+    ], "restore or save static depth before any moving caster", failures)
+    require(arb, "GL_DEPTH_BUFFER_BIT, GL_NEAREST", "unfiltered depth blit", failures)
+    require(arb, "qglDeleteRenderbuffers( 1, &csmWorldDepth )", "release BSP depth", failures)
+    require_order(shade, ["tess.csmCasterPass && ARB_DrawCSMCaster()",
+                          "RB_ApplyDlightShadowCasterNormalBias();"],
+                  "optional depth program with CPU fallback", failures)
     require_order(
         render,
         [

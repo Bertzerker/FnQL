@@ -3795,6 +3795,9 @@ void RE_LoadWorldMap( const char *name ) {
 	R_ClearSurfaceLightProxies();
 
 	tr.worldMapLoaded = qtrue;
+#ifdef USE_PMLIGHT
+	RB_InvalidateCSMWorld();
+#endif
 
 	// load it
 	size = ri.FS_ReadFile( name, &buffer.v );

@@ -725,90 +725,49 @@ qboolean R_CSMShadowAtlasLayout( int cascadeCount, int requestedCascadeSize, int
 	return qtrue;
 }
 
-static void R_CSMBuildFrustumSliceCorners( float splitNear, float splitFar, vec3_t corners[8] )
-{
-	const viewParms_t *view;
-	float tanHalfFovX;
-	float tanHalfFovY;
-	int distanceIndex;
-	int xSign;
-	int ySign;
-	int corner;
-
-	view = &tr.viewParms;
-	tanHalfFovX = tanf( view->fovX * M_PI / 360.0f );
-	tanHalfFovY = tanf( view->fovY * M_PI / 360.0f );
-	corner = 0;
-
-	for ( distanceIndex = 0; distanceIndex < 2; distanceIndex++ ) {
-		float distance = distanceIndex ? splitFar : splitNear;
-		float halfWidth = distance * tanHalfFovX;
-		float halfHeight = distance * tanHalfFovY;
-		vec3_t center;
-
-		VectorMA( view->or.origin, distance, view->or.axis[0], center );
-
-		for ( xSign = -1; xSign <= 1; xSign += 2 ) {
-			for ( ySign = -1; ySign <= 1; ySign += 2 ) {
-				VectorCopy( center, corners[corner] );
-				VectorMA( corners[corner], xSign * halfWidth, view->or.axis[1], corners[corner] );
-				VectorMA( corners[corner], ySign * halfHeight, view->or.axis[2], corners[corner] );
-				corner++;
-			}
-		}
-	}
-}
-
+// A radial split covers a sphere, so changing yaw, pitch, FOV or the visible
+// PVS cannot move a fixed world point between the near and far grids.
 static void R_CSMPlanCascade( int cascadeIndex, float splitNear, float splitFar,
 	const vec3_t lightAxis[3], int resolution )
 {
-	csmCascadePlan_t *cascade;
-	vec3_t corners[8];
-	vec3_t center;
+	csmCascadePlan_t *cascade = &tr.csm.cascades[cascadeIndex];
+	const int cellTexels = MAX( 1, resolution / 16 );
 	vec3_t lightCenter;
-	float radiusSquared;
-	float halfExtent;
-	float depthHalfExtent;
+	float halfExtent, depthHalfExtent, cell;
 	int i;
-
-	cascade = &tr.csm.cascades[cascadeIndex];
-	R_CSMBuildFrustumSliceCorners( splitNear, splitFar, corners );
-
-	VectorClear( center );
-	for ( i = 0; i < 8; i++ ) {
-		VectorAdd( center, corners[i], center );
-	}
-	VectorScale( center, 1.0f / 8.0f, center );
-
-	radiusSquared = 0.0f;
-	for ( i = 0; i < 8; i++ ) {
-		vec3_t delta;
-		float cornerRadiusSquared;
-
-		VectorSubtract( corners[i], center, delta );
-		cornerRadiusSquared = VectorLengthSquared( delta );
-		if ( cornerRadiusSquared > radiusSquared ) {
-			radiusSquared = cornerRadiusSquared;
-		}
-	}
 
 	cascade->splitNear = splitNear;
 	cascade->splitFar = splitFar;
-	cascade->radius = MAX( sqrtf( radiusSquared ), 1.0f );
-	cascade->texelSize = ( cascade->radius * 2.0f ) / (float)resolution;
-	halfExtent = ceilf( ( cascade->radius + cascade->texelSize * 0.5f ) /
-		cascade->texelSize ) * cascade->texelSize;
-	cascade->texelSize = ( halfExtent * 2.0f ) / (float)resolution;
-
-	/* Keep atlas X/Y stable while leaving light depth continuous for casters. */
-	depthHalfExtent = halfExtent * 2.0f;
+	cascade->radius = splitFar;
+	// Reserve half a cell per side for round-to-nearest and two filter
+	// texels. Moving one cell shifts by a whole number of shadow samples.
+	cascade->texelSize = 2.0f * cascade->radius / ( resolution - cellTexels - 4 );
+	halfExtent = 0.5f * resolution * cascade->texelSize;
+	cell = cellTexels * cascade->texelSize;
 
 	for ( i = 0; i < 3; i++ ) {
-		lightCenter[i] = DotProduct( center, lightAxis[i] );
+		lightCenter[i] = DotProduct( tr.viewParms.or.origin, lightAxis[i] );
 		VectorCopy( lightAxis[i], cascade->axis[i] );
 	}
-	lightCenter[1] = R_CSMSnapLightCoord( lightCenter[1], cascade->texelSize );
-	lightCenter[2] = R_CSMSnapLightCoord( lightCenter[2], cascade->texelSize );
+	lightCenter[1] = R_CSMSnapLightCoord( lightCenter[1], cell );
+	lightCenter[2] = R_CSMSnapLightCoord( lightCenter[2], cell );
+
+	// Depth covers the world along the sun ray. A roof above the near
+	// split must still occlude it, even when looking down or turning away.
+	depthHalfExtent = halfExtent * 2.0f;
+	if ( tr.world && tr.world->numBmodels > 0 ) {
+		const bmodel_t *world = &tr.world->bmodels[0];
+		vec3_t center;
+		float radius = 0.0f;
+		for ( i = 0; i < 3; ++i ) {
+			center[i] = ( world->bounds[1][i] + world->bounds[0][i] ) * 0.5f;
+			radius += fabsf( lightAxis[0][i] ) * ( world->bounds[1][i] - world->bounds[0][i] ) * 0.5f;
+		}
+		if ( radius > 0.0f ) {
+			lightCenter[0] = DotProduct( center, lightAxis[0] );
+			depthHalfExtent = radius + 128.0f;
+		}
+	}
 
 	VectorClear( cascade->origin );
 	for ( i = 0; i < 3; i++ ) {
@@ -882,9 +841,8 @@ static void R_PlanCascadedShadows( void )
 
 	zNear = MAX( r_znear->value, 1.0f );
 	maxDistance = r_csmMaxDistance ? r_csmMaxDistance->value : 2048.0f;
-	if ( tr.viewParms.zFar > zNear ) {
-		maxDistance = MIN( maxDistance, tr.viewParms.zFar );
-	}
+	// zFar follows the visible leaves. Using it to place cascade splits
+	// would move the light grid when the camera rotates in a doorway.
 	if ( maxDistance <= zNear + 1.0f ) {
 		tr.pc.c_csmSkippedProjection++;
 		return;

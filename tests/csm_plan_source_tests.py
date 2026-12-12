@@ -64,6 +64,36 @@ def check_source(label: str, relative_path: str, failures: list[str]) -> None:
     )
 
     require(snap, "return floorf( value / texelSize + 0.5f ) * texelSize;", f"{label} texel snap rounding", failures)
+    if label == "OpenGL":
+        reject(planner, "tr.viewParms.zFar", "camera-dependent split distance", failures)
+        reject(cascade, "tr.viewParms.or.axis", "camera-dependent sun basis", failures)
+        require_order(cascade, [
+            "cascade->radius = splitFar;",
+            "resolution - cellTexels - 4",
+            "cell = cellTexels * cascade->texelSize;",
+            "DotProduct( tr.viewParms.or.origin, lightAxis[i] )",
+            "R_CSMSnapLightCoord( lightCenter[1], cell )",
+            "R_CSMSnapLightCoord( lightCenter[2], cell )",
+            "const bmodel_t *world = &tr.world->bmodels[0];",
+            "lightCenter[0] = DotProduct( center, lightAxis[0] );",
+            "depthHalfExtent = radius + 128.0f;",
+            "VectorClear( cascade->origin );",
+        ], "stable world grid and sun-ray coverage", failures)
+        arb = (ROOT / "code/renderer/tr_arb.c").read_text(encoding="utf-8")
+        require_order(arb, [
+            "inner = R_CSMReceiverNear( cascade, cascadeIndex );",
+            "fadeStart = cascade->splitFar * CSM_FADE_START;",
+            "SUB eyeDelta, worldPos, eye;",
+            "DP3 mask.z, fragment.texcoord[1], fragment.texcoord[1];",
+            "MIN mask.w, mask.y, mask.z;",
+            "POW factor.x, factor.x, mask.w;",
+        ], "radial distance and multiplicative cascade overlap", failures)
+    else:
+        check_fitted_cascade(cascade, label, failures)
+    check_bounds(cascade, planner, label, failures)
+
+
+def check_fitted_cascade(cascade: str, label: str, failures: list[str]) -> None:
     require_order(
         cascade,
         [
@@ -94,6 +124,9 @@ def check_source(label: str, relative_path: str, failures: list[str]) -> None:
         f"{label} atlas light-space coordinates snapped before origin/bounds",
         failures,
     )
+
+
+def check_bounds(cascade: str, planner: str, label: str, failures: list[str]) -> None:
     require_order(
         cascade,
         [

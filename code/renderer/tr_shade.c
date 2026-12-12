@@ -2324,6 +2324,9 @@ void RB_StageIteratorGeneric( void )
 
 	RB_DeformTessGeometry();
 #ifdef USE_PMLIGHT
+	if ( tess.csmCasterPass && ARB_DrawCSMCaster() ) {
+		return;
+	}
 	RB_ApplyDlightShadowCasterNormalBias();
 #endif
 

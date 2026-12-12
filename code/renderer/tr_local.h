@@ -788,6 +788,12 @@ typedef struct {
 	vec3_t		bounds[2];
 } csmCascadePlan_t;
 
+// The last tenth of each radial split blends into the next (or daylight).
+#define CSM_FADE_START 0.9f
+static ID_INLINE float R_CSMReceiverNear( const csmCascadePlan_t *cascade, int index ) {
+	return index == 0 ? 0.0f : cascade->splitNear * CSM_FADE_START;
+}
+
 typedef struct {
 	qboolean	enabled;
 	qboolean	skySun;
@@ -1790,6 +1796,9 @@ typedef struct {
 	int		c_csmShadowAtlasCacheMisses;
 	int		c_csmShadowAtlasCacheUncacheable;
 	int		c_csmShadowAtlasMsec;
+	int		c_csmWorldHits;
+	int		c_csmWorldMisses;
+	int		c_csmWorldSurfaces;
 	int		c_csmShadowReceiverWorldSurfaces;
 	int		c_csmShadowReceiverEntitySurfaces;
 #endif
@@ -2089,6 +2098,9 @@ extern cvar_t	*r_surfaceLightProxyShadows;	// 0 - 1
 extern cvar_t	*r_surfaceLightProxyShadowMaxLights; // 0 - MAX_DLIGHTS
 extern cvar_t	*r_surfaceLightProxyDebug;	// 0 - 1
 extern cvar_t	*r_csmShadows;			// 0 - 1
+extern cvar_t	*r_csmWorldCache;
+extern cvar_t	*r_csmFastPath;
+void RB_InvalidateCSMWorld( void );
 extern cvar_t	*r_csmCascadeCount;		// 1 - CSM_MAX_CASCADES
 extern cvar_t	*r_csmMaxDistance;		// maximum shadowed camera distance
 extern cvar_t	*r_csmSplitLambda;		// 0.0 - 1.0
@@ -2544,6 +2556,7 @@ int R_LightForPoint( vec3_t point, vec3_t ambientLight, vec3_t directedLight, ve
 void ARB_SetupLightParams( const shaderStage_t *pStage );
 void ARB_LightingPass( void );
 void ARB_CSMShadowPass( void );
+qboolean ARB_DrawCSMCaster( void );
 qboolean ARB_DlightShadowCasterVBOBegin( const vec3_t lightOrigin );
 void ARB_DlightShadowCasterVBOEnd( void );
 #ifdef RENDERER_GLX
@@ -2622,6 +2635,8 @@ qboolean FBO_CSMShadowsAvailable( void );
 qboolean FBO_CSMShadowsReady( void );
 qboolean FBO_CSMShadowAtlasAvailable( void );
 qboolean FBO_BeginCSMShadowAtlas( void );
+qboolean FBO_CSMWorldAvailable( void );
+void FBO_CopyCSMWorldTile( int index, qboolean restore );
 void FBO_EndCSMShadowAtlas( void );
 void FBO_MarkCSMShadowAtlasRendered( void );
 int FBO_CSMShadowAtlasWidth( void );
@@ -3073,6 +3088,7 @@ typedef enum {
 	CSM_SHADOW_FRAGMENT,
 
 	DLIGHT_SHADOW_CASTER_VERTEX,
+	CSM_CASTER_VERTEX,
 #endif
 	SPRITE_FRAGMENT,
 	DEPTH_FADE_FRAGMENT,
