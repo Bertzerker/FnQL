@@ -520,8 +520,8 @@ int main() {
         self.assertIn('Cvar_VariableIntegerValue( "com_buildScript" )', add_all)
         self.assertIn("FS_WorkshopItemAlreadyMounted", add_all)
         self.assertIn(
-            'FS_BuildOSPath( fs_basepath->string, BASEGAME, "pak00.pk3" )',
-            trusted_marker,
+            'FS_BuildOSPath( root, BASEGAME, "pak00.pk3" )',
+            extract_braced_definition(source, "FS_BasePakReadableAt"),
         )
         self.assertNotIn("fs_searchpaths", trusted_marker)
         self.assertIn("path->pack->workshopItemId == 0", loaded_marker)
@@ -530,6 +530,7 @@ int main() {
         source = read_source("code/qcommon/files.c")
         fragments = "\n\n".join(
             (
+                extract_braced_definition(source, "FS_BasePakReadableAt"),
                 extract_braced_definition(source, "FS_HasTrustedBasePakOnDisk"),
                 extract_braced_definition(source, "FS_HasQuakeLiveBasePak"),
             )
@@ -560,6 +561,9 @@ struct searchpath_t {
 
 static cvar_t basePath{"/retail"};
 static cvar_t *fs_basepath = &basePath;
+static const char *steamPath;
+static const char *Sys_SteamPath() { return steamPath; }
+static int FS_FilenameCompare(const char *a, const char *b) { return std::strcmp(a, b); }
 static searchpath_t *fs_searchpaths;
 static bool markerReadable;
 static int markerOpenCount;
@@ -618,6 +622,11 @@ int main() {
     basePath.string = "";
     if (FS_HasTrustedBasePakOnDisk()) return 40;
     if (markerOpenCount != 2) return 41;
+    basePath.string = "/portable";
+    steamPath = "/retail";
+    if (!FS_HasTrustedBasePakOnDisk()) return 50;
+    markerReadable = false;
+    if (FS_HasTrustedBasePakOnDisk()) return 51;
     return 0;
 }
 """

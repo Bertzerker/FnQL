@@ -6371,16 +6371,16 @@ Checks retail's exact pre-Workshop marker without consulting search paths.
 Workshop content therefore cannot authorize its own archive enumeration.
 =================================
 */
-static qboolean FS_HasTrustedBasePakOnDisk( void )
+static qboolean FS_BasePakReadableAt( const char *root )
 {
 	const char *basePakPath;
 	FILE *basePak;
 
-	if ( fs_basepath == NULL || fs_basepath->string[0] == '\0' ) {
+	if ( root == NULL || root[0] == '\0' ) {
 		return qfalse;
 	}
 
-	basePakPath = FS_BuildOSPath( fs_basepath->string, BASEGAME, "pak00.pk3" );
+	basePakPath = FS_BuildOSPath( root, BASEGAME, "pak00.pk3" );
 	if ( basePakPath[0] == '\0' ) {
 		return qfalse;
 	}
@@ -6392,6 +6392,18 @@ static qboolean FS_HasTrustedBasePakOnDisk( void )
 
 	fclose( basePak );
 	return qtrue;
+}
+
+static qboolean FS_HasTrustedBasePakOnDisk( void )
+{
+	const char *base = fs_basepath ? fs_basepath->string : NULL;
+	if ( FS_BasePakReadableAt( base ) ) {
+		return qtrue;
+	}
+	// A portable client may keep its engine and mod outside its retail Steam install.
+	const char *retail = Sys_SteamPath();
+	return retail && ( !base || FS_FilenameCompare( base, retail ) )
+		&& FS_BasePakReadableAt( retail );
 }
 
 
