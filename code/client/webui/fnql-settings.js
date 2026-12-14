@@ -582,6 +582,87 @@
             help: 'Drops world sounds outside the listener visibility set.' }
         ]
       }
+    ],
+    hud: [
+      {
+        title: 'Crosshair Outlines & Reactions',
+        left: [
+          { name: 'cg_crosshairOutline', title: 'Layer 1 Outline', type: 'bool' },
+          { name: 'cg_crosshairOutlineThickness', title: 'Outline Thickness', type: 'range', min: 0, max: 8, step: 0.25,
+            help: 'Shared outline thickness (in 640-wide HUD units) when layer thickness is -1.' },
+          { name: 'cg_crosshairAlpha', title: 'Layer 1 Alpha (Opacity)', type: 'range', min: 0, max: 1, step: 0.05 },
+          { name: 'cg_crosshairReact', title: 'Layer 1 Reaction', type: 'select', options: [
+            ['0', 'Static (none)'], ['1', 'Hit only'], ['2', 'Item pickup only'], ['3', 'Hit & item pickup']
+          ] }
+        ],
+        right: [
+          { name: 'cg_crosshairPulse', title: 'Item Pickup Pulse', type: 'bool' },
+          { name: 'cg_crosshairHitStyle', title: 'Hit Reaction Style', type: 'range', min: 0, max: 8, step: 1 },
+          { name: 'r_vectorGraphics', title: 'Vector Graphics (UI, HUD & 3D)', type: 'bool' }
+        ]
+      },
+      {
+        title: '3D World Icons & Flag Scaling',
+        left: [
+          { name: 'cg_simpleItems', title: 'Simple Items (2D Pickups)', type: 'bool',
+            help: 'Swaps 3D weapon, health, armor and powerup pickups for floating 2D vector icons.' },
+          { name: 'cg_simpleItemsRadius', title: 'Simple Items Base Radius', type: 'range', min: 8, max: 24, step: 1 },
+          { name: 'cg_simpleItemsScale', title: 'Simple Items Scale', type: 'range', min: 0.25, max: 4.0, step: 0.05 }
+        ],
+        right: [
+          { name: 'cg_simpleFlags', title: 'Simple Flags (2D World Flag)', type: 'bool',
+            help: 'Replaces 3D world flags with floating 2D vector flag icons.' },
+          { name: 'cg_flagScale', title: 'Flag Scale', type: 'range', min: 0.25, max: 4.0, step: 0.05,
+            help: 'Resizes world flags, carrier sprites and flag markers in 3D space.' },
+          { name: 'cg_flagStyle', title: '3D Flag Style', type: 'select', options: [
+            ['1', 'Classic Flag'], ['2', 'AfterLive Pennant (Flag3)']
+          ] }
+        ]
+      },
+      {
+        title: 'Crosshair Layer 2',
+        left: [
+          { name: 'cg_drawCrosshair2', title: 'Layer 2 Crosshair', type: 'range', min: 0, max: 29, step: 1,
+            help: '0 disables Layer 2; 1-29 selects the crosshair style.' },
+          { name: 'cg_crosshair2Size', title: 'Layer 2 Size', type: 'range', min: 0, max: 320, step: 1 },
+          { name: 'cg_crosshair2Color', title: 'Layer 2 Color', type: 'range', min: 1, max: 26, step: 1 },
+          { name: 'cg_crosshair2Alpha', title: 'Layer 2 Alpha (Opacity)', type: 'range', min: 0, max: 1, step: 0.05 },
+          { name: 'cg_crosshair2Brightness', title: 'Layer 2 Brightness', type: 'range', min: 0, max: 1, step: 0.05 },
+          { name: 'cg_crosshair2Health', title: 'Layer 2 Color By Health', type: 'bool' }
+        ],
+        right: [
+          { name: 'cg_crosshair2Outline', title: 'Layer 2 Outline', type: 'bool' },
+          { name: 'cg_crosshair2OutlineThickness', title: 'Layer 2 Outline Thickness', type: 'range', min: -1, max: 8, step: 0.25,
+            help: 'Set to -1 to inherit Outline Thickness.' },
+          { name: 'cg_crosshair2React', title: 'Layer 2 Reaction', type: 'select', options: [
+            ['0', 'Static (none)'], ['1', 'Hit only'], ['2', 'Item pickup only'], ['3', 'Hit & item pickup']
+          ] },
+          { name: 'cg_crosshair2X', title: 'Layer 2 X Offset', type: 'range', min: -320, max: 320, step: 1 },
+          { name: 'cg_crosshair2Y', title: 'Layer 2 Y Offset', type: 'range', min: -240, max: 240, step: 1 }
+        ]
+      },
+      {
+        title: 'Crosshair Layer 3',
+        left: [
+          { name: 'cg_drawCrosshair3', title: 'Layer 3 Crosshair', type: 'range', min: 0, max: 29, step: 1,
+            help: '0 disables Layer 3; 1-29 selects the crosshair style.' },
+          { name: 'cg_crosshair3Size', title: 'Layer 3 Size', type: 'range', min: 0, max: 320, step: 1 },
+          { name: 'cg_crosshair3Color', title: 'Layer 3 Color', type: 'range', min: 1, max: 26, step: 1 },
+          { name: 'cg_crosshair3Alpha', title: 'Layer 3 Alpha (Opacity)', type: 'range', min: 0, max: 1, step: 0.05 },
+          { name: 'cg_crosshair3Brightness', title: 'Layer 3 Brightness', type: 'range', min: 0, max: 1, step: 0.05 },
+          { name: 'cg_crosshair3Health', title: 'Layer 3 Color By Health', type: 'bool' }
+        ],
+        right: [
+          { name: 'cg_crosshair3Outline', title: 'Layer 3 Outline', type: 'bool' },
+          { name: 'cg_crosshair3OutlineThickness', title: 'Layer 3 Outline Thickness', type: 'range', min: -1, max: 8, step: 0.25,
+            help: 'Set to -1 to inherit Outline Thickness.' },
+          { name: 'cg_crosshair3React', title: 'Layer 3 Reaction', type: 'select', options: [
+            ['0', 'Static (none)'], ['1', 'Hit only'], ['2', 'Item pickup only'], ['3', 'Hit & item pickup']
+          ] },
+          { name: 'cg_crosshair3X', title: 'Layer 3 X Offset', type: 'range', min: -320, max: 320, step: 1 },
+          { name: 'cg_crosshair3Y', title: 'Layer 3 Y Offset', type: 'range', min: -240, max: 240, step: 1 }
+        ]
+      }
     ]
   };
 
@@ -1183,6 +1264,180 @@
         section.appendChild(group);
       }
     }
+    if (route === 'hud' && !section.querySelector('.fnql-xhair-maker')) {
+      injectCrosshairMaker(section, cache);
+    }
+  }
+
+  var XHAIR_PALETTE = [
+    [255, 0, 0], [255, 70, 0], [255, 128, 0], [255, 187, 0], [255, 255, 0],
+    [187, 255, 0], [128, 255, 0], [70, 255, 0], [0, 255, 0], [0, 255, 70],
+    [0, 255, 128], [0, 255, 187], [0, 255, 255], [0, 187, 255], [0, 128, 255],
+    [0, 70, 255], [0, 0, 255], [70, 0, 255], [128, 0, 255], [187, 0, 255],
+    [255, 0, 255], [255, 0, 187], [255, 0, 128], [255, 0, 70], [255, 255, 255],
+    [128, 128, 128]
+  ];
+  var xhairBgMode = 0;
+
+  function xhairNum(cache, name, fallback) {
+    var v = cvarValue(cache, name);
+    var n = v !== null && v !== '' ? Number(v) : NaN;
+    return isNaN(n) ? fallback : n;
+  }
+
+  function injectCrosshairMaker(section, cache) {
+    var group = el('div', 'fnql-group fnql-xhair-maker');
+    var heading = el('h1', null, 'Crosshair Maker');
+    var body = el('div', 'fnql-xhair-body');
+    var left = el('div', 'fnql-xhair-preview-col');
+    var bgBar = el('div', 'fnql-xhair-bar');
+    var canvas = el('canvas', 'fnql-xhair-canvas');
+    var right = el('div', 'fnql-xhair-info-col');
+    var presets = el('div', 'fnql-xhair-presets');
+    var swatchWrap = el('div', 'fnql-xhair-swatches');
+    var help = el('div', 'fnql-cvar-help');
+    var bgs = ['Dark', 'Stone', 'Bright'];
+    var i;
+
+    canvas.width = 180;
+    canvas.height = 180;
+    for (i = 0; i < bgs.length; i += 1) {
+      (function (idx, label) {
+        var btn = el('button', 'fnql-xhair-btn', label);
+        btn.type = 'button';
+        btn.onclick = function () {
+          xhairBgMode = idx;
+          drawCrosshairMaker(group, cvarCache());
+        };
+        bgBar.appendChild(btn);
+      }(i, bgs[i]));
+    }
+    left.appendChild(bgBar);
+    left.appendChild(canvas);
+
+    function presetBtn(label, cmds) {
+      var btn = el('button', 'fnql-xhair-btn', label);
+      btn.type = 'button';
+      btn.onclick = function () {
+        var k;
+        for (k = 0; k < cmds.length; k += 1) {
+          sendCommand('set ' + cmds[k][0] + ' "' + cmds[k][1] + '"');
+        }
+        window.setTimeout(attach, 100);
+      };
+      presets.appendChild(btn);
+    }
+
+    presetBtn('Preset: Cross in Circle', [
+      ['cg_drawCrosshair', '21'], ['cg_crosshairSize', '32'], ['cg_crosshairColor', '25'],
+      ['cg_crosshairAlpha', '1'], ['cg_crosshairOutline', '1'], ['cg_crosshairOutlineThickness', '1.0'],
+      ['cg_crosshairReact', '1'],
+      ['cg_drawCrosshair2', '20'], ['cg_crosshair2Size', '76'], ['cg_crosshair2Color', '9'],
+      ['cg_crosshair2Alpha', '0.65'], ['cg_crosshair2Outline', '1'], ['cg_crosshair2OutlineThickness', '-1'],
+      ['cg_crosshair2React', '2'],
+      ['cg_drawCrosshair3', '25'], ['cg_crosshair3Size', '18'], ['cg_crosshair3Color', '1'],
+      ['cg_crosshair3Alpha', '1'], ['cg_crosshair3Outline', '1'], ['cg_crosshair3OutlineThickness', '0.75'],
+      ['cg_crosshair3React', '0'], ['cg_crosshairHitStyle', '4'], ['cg_crosshairPulse', '1']
+    ]);
+    presetBtn('Preset: Dot + Halo', [
+      ['cg_drawCrosshair', '6'], ['cg_crosshairSize', '32'], ['cg_crosshairColor', '25'],
+      ['cg_crosshairAlpha', '1'], ['cg_crosshairOutline', '1'], ['cg_crosshairReact', '1'],
+      ['cg_drawCrosshair2', '23'], ['cg_crosshair2Size', '72'], ['cg_crosshair2Color', '13'],
+      ['cg_crosshair2Alpha', '0.45'], ['cg_crosshair2Outline', '0'], ['cg_crosshair2React', '2'],
+      ['cg_drawCrosshair3', '0']
+    ]);
+    presetBtn('Reset Layers', [
+      ['cg_drawCrosshair', '2'], ['cg_crosshairSize', '32'], ['cg_crosshairColor', '25'],
+      ['cg_crosshairAlpha', '1'], ['cg_crosshairOutline', '0'], ['cg_crosshairReact', '3'],
+      ['cg_drawCrosshair2', '0'], ['cg_drawCrosshair3', '0']
+    ]);
+
+    for (i = 0; i < XHAIR_PALETTE.length; i += 1) {
+      var sw = el('span', 'fnql-xhair-swatch');
+      sw.style.backgroundColor = 'rgb(' + XHAIR_PALETTE[i].join(',') + ')';
+      sw.title = 'Color ' + (i + 1);
+      swatchWrap.appendChild(sw);
+    }
+
+    help.textContent = '26 palette colors (1-26). Custom SVGs load from afterlive/gfx/2d/crosshair1..29.svg (or a zzz-*.pk3). In-game ESC -> Options -> Crosshair Maker provides live shape icons and hit/pickup simulation.';
+    right.appendChild(presets);
+    right.appendChild(swatchWrap);
+    right.appendChild(help);
+
+    body.appendChild(left);
+    body.appendChild(right);
+    group.appendChild(heading);
+    group.appendChild(body);
+    section.appendChild(group);
+    drawCrosshairMaker(group, cache);
+  }
+
+  function drawCrosshairMaker(group, cache) {
+    var canvas = group.querySelector('.fnql-xhair-canvas');
+    var ctx = canvas && canvas.getContext ? canvas.getContext('2d') : null;
+    var bgCols = [['#10151d', '#19212e'], ['#42382e', '#52463a'], ['#b8cce0', '#9eb6cf']][xhairBgMode] || ['#10151d', '#19212e'];
+    var sharedThick = xhairNum(cache, 'cg_crosshairOutlineThickness', 1);
+    var layerIdx;
+    var x, y;
+    if (!ctx) {
+      return;
+    }
+    for (y = 0; y < 180; y += 15) {
+      for (x = 0; x < 180; x += 15) {
+        ctx.fillStyle = ((x / 15 + y / 15) % 2 === 0) ? bgCols[0] : bgCols[1];
+        ctx.fillRect(x, y, 15, 15);
+      }
+    }
+    ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, 90);
+    ctx.lineTo(180, 90);
+    ctx.moveTo(90, 0);
+    ctx.lineTo(90, 180);
+    ctx.stroke();
+
+    for (layerIdx = 1; layerIdx <= 3; layerIdx += 1) {
+      var pfx = layerIdx === 1 ? 'cg_crosshair' : 'cg_crosshair' + layerIdx;
+      var idx = Math.round(xhairNum(cache, layerIdx === 1 ? 'cg_drawCrosshair' : 'cg_drawCrosshair' + layerIdx, layerIdx === 1 ? 2 : 0));
+      var size = Math.min(160, Math.max(0, xhairNum(cache, pfx + 'Size', 32)));
+      var colIdx = Math.round(xhairNum(cache, pfx + 'Color', 25)) - 1;
+      var bright = Math.max(0, Math.min(1, xhairNum(cache, pfx + 'Brightness', 1)));
+      var alpha = Math.max(0, Math.min(1, xhairNum(cache, pfx + 'Alpha', 1)));
+      var outOn = Math.round(xhairNum(cache, pfx + 'Outline', 0));
+      var thick = xhairNum(cache, pfx + 'OutlineThickness', layerIdx === 1 ? 1 : -1);
+      var ox = xhairNum(cache, pfx + 'X', 0);
+      var oy = xhairNum(cache, pfx + 'Y', 0);
+      var rgb;
+      if (idx <= 0 || size <= 0 || alpha <= 0) {
+        continue;
+      }
+      if (thick < 0) {
+        thick = sharedThick;
+      }
+      rgb = XHAIR_PALETTE[(colIdx >= 0 && colIdx < 26) ? colIdx : 24];
+      ctx.save();
+      ctx.translate(90 + ox * 0.5, 90 + oy * 0.5);
+      ctx.globalAlpha = alpha;
+      if (outOn && thick > 0) {
+        ctx.strokeStyle = 'rgba(0,0,0,' + (alpha < 0.99 ? 0.65 : 1) + ')';
+        ctx.lineWidth = Math.min(8, thick * 2 + 2);
+        ctx.beginPath();
+        ctx.arc(0, 0, Math.max(2, size * 0.42), 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.strokeStyle = 'rgb(' + Math.round(rgb[0] * bright) + ',' + Math.round(rgb[1] * bright) + ',' + Math.round(rgb[2] * bright) + ')';
+      ctx.fillStyle = ctx.strokeStyle;
+      ctx.lineWidth = Math.max(1.5, size * 0.06);
+      ctx.beginPath();
+      ctx.arc(0, 0, Math.max(2, size * 0.42), 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.font = 'bold 11px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('L' + layerIdx + ':#' + idx, 0, (layerIdx - 2) * 14);
+      ctx.restore();
+    }
   }
 
   function syncValues(root, cache) {
@@ -1194,6 +1449,10 @@
       if (value !== null && row.__fnqlSync) {
         row.__fnqlSync(value);
       }
+    }
+    var maker = root.querySelector('.fnql-xhair-maker');
+    if (maker) {
+      drawCrosshairMaker(maker, cache);
     }
   }
 

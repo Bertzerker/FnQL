@@ -2,7 +2,16 @@
 
 `fnql_glx_logic_tests` covers renderer-independent GLx classification logic. It does not create an OpenGL context, include `code/renderer`, or require game assets.
 
-The harness currently checks:
+The standalone `glx_iqm_cache_tests.cpp` runs the GLx cache implementation against a simulated GL buffer and fences. It covers byte reuse, short index lists down to a single packed word, slot lifetime, index narrowing, capacity limits, unavailable sync, failed updates and the client-array fallback. Run alongside the shared range tests from an x64 developer prompt at the engine root.
+
+```powershell
+cl.exe /nologo /EHsc /std:c++17 /O2 /W4 /Fo:glx_iqm_cache_tests.obj /Fe:glx_iqm_cache_tests.exe tests/glx/glx_iqm_cache_tests.cpp
+.\glx_iqm_cache_tests.exe
+cl.exe /nologo /O2 /Fo:vk_vertex_cache_tests.obj /Fe:vk_vertex_cache_tests.exe tests/vk_vertex_cache_tests.c
+.\vk_vertex_cache_tests.exe
+```
+
+The GLx logic harness currently checks:
 
 - GLSL material permutation key selection for RC-supported single-texture, multitexture, texmod, environment, depth-fragment, and fog shapes.
 - Compilation from prepared shader-stage language into `MaterialIR` and material state plans, including preserved sort values and named unsupported-reason bits.

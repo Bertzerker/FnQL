@@ -476,10 +476,16 @@ void RE_AddRefEntityToScene( const refEntity_t *ent, qboolean intShaderTime ) {
 	}
 
 	R_TrackMuzzleFlashLightEntity( ent );
+#ifdef RENDERER_GLX
+	backEndData->entities[r_numentities].iqmCorrectionJoints = 0;
+#endif
 	backEndData->entities[r_numentities].iqmCorrections = NULL;
 	backEndData->entities[r_numentities].e = *ent;
 	backEndData->entities[r_numentities].lightingCalculated = qfalse;
 	backEndData->entities[r_numentities].intShaderTime = intShaderTime;
+	backEndData->entities[r_numentities].hasVectorUV = qfalse;
+	backEndData->entities[r_numentities].vectorSize = 0;
+	backEndData->entities[r_numentities].vectorShader = NULL;
 
 	r_numentities++;
 }
@@ -502,6 +508,9 @@ qboolean RE_AddIQMWithCorrections(const refEntity_t *ent,int count,const float *
     if (index==r_numentities) return qfalse;
     dest=&backEndData->iqmCorrections[backEndData->iqmCorrectionCount++][0][0];
     Com_Memcpy(dest,matrices,count*12*sizeof(float));
+#ifdef RENDERER_GLX
+	backEndData->entities[index].iqmCorrectionJoints = count;
+#endif
     backEndData->entities[index].iqmCorrections=dest;
     return qtrue;
 }

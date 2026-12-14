@@ -246,6 +246,12 @@ struct DlightProgram {
 	GLint projectedControlUniform;
 	GLint projectedOriginRadiusUniform;
 	GLint projectedColorFlagsUniform;
+	// These values are owned by this linked program. Creating a program
+	// zeroes the entire record, including the validity mask.
+	float lastValues[12][4];
+	unsigned int validValues;
+	bool samplersSet;
+	bool projectedControlZero;
 };
 
 struct ProjectedDlightMdiFns {
@@ -287,6 +293,7 @@ struct DlightState {
 	cvar_t *scissor;
 	cvar_t *projectedProgram;
 	cvar_t *projectedMdi;
+	cvar_t *shadowReuse;
 	DlightFns fns;
 	DlightProgram programs[GLX_DLIGHT_PROGRAM_LIMIT];
 	int programCount;
@@ -306,6 +313,7 @@ struct DlightState {
 	unsigned int bindFailures;
 	unsigned int unbinds;
 	unsigned int uniformUpdates;
+	unsigned int uniformSkips;
 	unsigned int legacyPasses;
 	unsigned int textureBinds;
 	unsigned int fogTextureBinds;
@@ -542,6 +550,7 @@ static void GLX_Dlight_ResetCounters( DlightState *state )
 	state->bindFailures = 0;
 	state->unbinds = 0;
 	state->uniformUpdates = 0;
+	state->uniformSkips = 0;
 	state->legacyPasses = 0;
 	state->textureBinds = 0;
 	state->fogTextureBinds = 0;
@@ -2171,6 +2180,7 @@ static qboolean GLX_Dlight_BindProjectedShaderInput( DlightState *state,
 	control[2] = executionPlan.execute ? 1.0f : 0.0f;
 	control[3] = executionPlan.backend == ProjectedDlightShaderBackend::StreamResource ?
 		1.0f : 0.0f;
+	program->projectedControlZero = false;
 	GLX_Dlight_SetUniform4fvCount( state, program->projectedControlUniform, 1,
 		control );
 	GLX_Dlight_SetUniform4fvCount( state, program->projectedOriginRadiusUniform,
@@ -2279,8 +2289,13 @@ static qboolean GLX_Dlight_ClearProjectedShaderInput( DlightState *state )
 		return qfalse;
 	}
 
-	GLX_Dlight_SetUniform4fv( state, program->projectedControlUniform,
-		noProjectedDlights );
+	// Stream range cleanup above is per draw. The control uniform itself
+	// persists on this program until the next projected lighting bind.
+	if ( !program->projectedControlZero || !state->shadowReuse || !(state->shadowReuse->integer & 4) ) {
+		GLX_Dlight_SetUniform4fv( state, program->projectedControlUniform,
+			noProjectedDlights );
+		program->projectedControlZero = true;
+	}
 	return qtrue;
 }
 
@@ -2290,6 +2305,7 @@ static void GLX_Dlight_RegisterCvars( DlightState *state )
 		return;
 	}
 
+	state->shadowReuse = RI().Cvar_Get( "r_shadowReuse", "7", CVAR_TEMP );
 	state->enabled = RI().Cvar_Get( "r_glxDlightProgram", "1", CVAR_ARCHIVE_ND );
 	RI().Cvar_SetDescription( state->enabled,
 		"Use a GLx-native GLSL dynamic-light program for r_dlightMode 1/2, falling back to the ARB path when unsupported." );
@@ -2411,27 +2427,52 @@ static qboolean GLX_Dlight_BindProgram( DlightState *state, qboolean linear,
 	state->fns.UseProgram( program->program );
 	state->currentProgram = program->program;
 	state->binds++;
-	if ( program->texture0Uniform >= 0 ) {
-		state->fns.Uniform1i( program->texture0Uniform, 0 );
+	const bool reuse = state->shadowReuse && (state->shadowReuse->integer & 4);
+	if ( !reuse ) {
+		program->validValues = 0;
 	}
-	if ( program->fogTextureUniform >= 0 ) {
-		state->fns.Uniform1i( program->fogTextureUniform, 1 );
+	if ( !reuse || !program->samplersSet ) {
+		if ( program->texture0Uniform >= 0 ) {
+			state->fns.Uniform1i( program->texture0Uniform, 0 );
+		}
+		if ( program->fogTextureUniform >= 0 ) {
+			state->fns.Uniform1i( program->fogTextureUniform, 1 );
+		}
+		if ( program->shadowTextureUniform >= 0 ) {
+			state->fns.Uniform1i( program->shadowTextureUniform, 2 );
+		}
+		program->samplersSet = true;
 	}
-	if ( program->shadowTextureUniform >= 0 ) {
-		state->fns.Uniform1i( program->shadowTextureUniform, 2 );
-	}
-	GLX_Dlight_SetUniform4fv( state, program->eyePosUniform, eyePos );
-	GLX_Dlight_SetUniform4fv( state, program->lightPosUniform, lightPos );
-	GLX_Dlight_SetUniform4fv( state, program->lightColorUniform, lightColor );
-	GLX_Dlight_SetUniform4fv( state, program->lightVectorUniform, lightVector );
-	GLX_Dlight_SetUniform4fv( state, program->texFactorsUniform, texFactors );
-	GLX_Dlight_SetUniform4fv( state, program->dlightFactorsUniform, dlightFactors );
-	GLX_Dlight_SetUniform4fv( state, program->fogDistanceVectorUniform, fogDistanceVector );
-	GLX_Dlight_SetUniform4fv( state, program->fogDepthVectorUniform, fogDepthVector );
-	GLX_Dlight_SetUniform4fv( state, program->dlightShadowUniform, dlightShadow );
-	GLX_Dlight_SetUniform4fv( state, program->shadowAtlasUniform, shadowAtlas );
-	GLX_Dlight_SetUniform4fv( state, program->shadowDepthUniform, shadowDepth );
-	GLX_Dlight_SetUniform4fv( state, program->shadowFilterUniform, shadowFilter );
+	// Projected-light arrays have their own update path and are intentionally
+	// excluded. Byte comparison preserves signed zeros and NaN payloads.
+	const auto setValue = [&]( unsigned int slot, GLint location, const float *value ) {
+		if ( location < 0 || !value ) {
+			return;
+		}
+		if ( reuse ) {
+			const unsigned int bit = 1u << slot;
+			auto &last = program->lastValues[slot];
+			if ( (program->validValues & bit) && std::memcmp( last, value, sizeof( last ) ) == 0 ) {
+				state->uniformSkips++;
+				return;
+			}
+			std::memcpy( last, value, sizeof( last ) );
+			program->validValues |= bit;
+		}
+		GLX_Dlight_SetUniform4fv( state, location, value );
+	};
+	setValue( 0, program->eyePosUniform, eyePos );
+	setValue( 1, program->lightPosUniform, lightPos );
+	setValue( 2, program->lightColorUniform, lightColor );
+	setValue( 3, program->lightVectorUniform, lightVector );
+	setValue( 4, program->texFactorsUniform, texFactors );
+	setValue( 5, program->dlightFactorsUniform, dlightFactors );
+	setValue( 6, program->fogDistanceVectorUniform, fogDistanceVector );
+	setValue( 7, program->fogDepthVectorUniform, fogDepthVector );
+	setValue( 8, program->dlightShadowUniform, dlightShadow );
+	setValue( 9, program->shadowAtlasUniform, shadowAtlas );
+	setValue( 10, program->shadowDepthUniform, shadowDepth );
+	setValue( 11, program->shadowFilterUniform, shadowFilter );
 	GLX_Dlight_ClearProjectedShaderInput( state );
 	if ( program->fogEyeTUniform >= 0 ) {
 		state->fns.Uniform1f( program->fogEyeTUniform, fogEyeT );
@@ -2491,6 +2532,7 @@ static void GLX_Dlight_PrintInfo( const DlightState &state )
 	RI().Printf( PRINT_ALL, "  dlight program binds: %u/%u, failures %u, unbinds %u, uniform vec4 updates %u\n",
 		state.binds, state.bindAttempts, state.bindFailures, state.unbinds,
 		state.uniformUpdates );
+	RI().Printf( PRINT_ALL, "  dlight unchanged uniforms skipped: %u\n", state.uniformSkips );
 	RI().Printf( PRINT_ALL, "  dlight state: legacy passes %u, texture binds %u, fog textures %u, shadow textures %u/%u, shadow fbo %u/%u, state changes %u\n",
 		state.legacyPasses,
 		state.textureBinds,
@@ -3041,6 +3083,7 @@ public:
 	void EndBackendTimer();
 	void BeginGpuPassTimer( int pass );
 	void EndGpuPassTimer( int pass );
+	void SetSunInterior( qboolean interior );
 	void FrameComplete();
 	void PrintCaps() const;
 	void PrintInfo() const;
@@ -3123,6 +3166,13 @@ public:
 		int rgbWaveFunc, int alphaWaveFunc,
 		unsigned int texModWaveFuncs0, unsigned int texModWaveFuncs1,
 		int fogAdjust, int materialCombine, qboolean fogPass );
+	qboolean BeginAsyncFrame( qboolean allow )
+	{
+		const bool debug = caps_.features.debugContext || GLX_Debug_CallbackInstalled( debug_ ) ||
+			( debug_.r_glxDebug && debug_.r_glxDebug->integer );
+		return GLX_Stream_BeginAsyncFrame( &stream_, allow && !debug ? qtrue : qfalse );
+	}
+	qboolean IQMRanges( glxIQMRanges_t *ranges ) { return GLX_Stream_IQMRanges( &stream_, ranges ); }
 	qboolean StreamReserve( int bytes, int alignment, glxStreamReservation_t *reservation );
 	qboolean StreamUploadAt( glxStreamReservation_t *reservation, int relativeOffset, const void *data, int bytes );
 	void StreamCommit( glxStreamReservation_t *reservation );
@@ -3394,6 +3444,11 @@ void RendererModule::BeginGpuPassTimer( int pass )
 void RendererModule::EndGpuPassTimer( int pass )
 {
 	GLX_Profiler_EndGpuPassTimer( &profiler_, pass );
+}
+
+void RendererModule::SetSunInterior( qboolean interior )
+{
+	GLX_Profiler_SetSunInterior( &profiler_, interior );
 }
 
 void RendererModule::FrameComplete()
@@ -4037,6 +4092,7 @@ void RendererModule::PrintFrameCounters() const
 	const unsigned int otherPassVertices = executor_.dynamicVertices > focusedPassVertices ?
 		executor_.dynamicVertices - focusedPassVertices : 0u;
 
+	GLX_Stream_PrintIQMStats();
 	RI().Printf( PRINT_ALL, "glx: tier %s, batches %u, draws %u/%u idx, stream %s/%s %.2fMB/%uwraps/%urejects shadow %u, frames %u, backend queries %u, gpu %s, static %i batches/%i packets/%i surfaces/%i verts/%i indexes %.2f MB, arena %s %.2f MB\n",
 		GLX_Caps_TierName( caps_.tier ),
 		profiler_.shaderBatches,
@@ -5553,6 +5609,10 @@ void RendererModule::PushShaderDebugGroup( const char *shaderName, int numVertex
 {
 	char label[192];
 
+	// This runs once per shader batch, even in a normal non-debug game.
+	if ( !debug_.r_glxDebugGroups || !debug_.r_glxDebugGroups->integer || !debug_.fns.PushDebugGroup ) {
+		return;
+	}
 	if ( !shaderName || !*shaderName ) {
 		shaderName = "<unnamed>";
 	}
@@ -6146,6 +6206,11 @@ extern "C" void GLX_Renderer_EndGpuPassTimer( int pass )
 	glx::g_module.EndGpuPassTimer( pass );
 }
 
+extern "C" void GLX_Renderer_SetSunInterior( qboolean interior )
+{
+	glx::g_module.SetSunInterior( interior );
+}
+
 extern "C" void GLX_Renderer_FrameComplete( void )
 {
 	glx::g_module.FrameComplete();
@@ -6424,6 +6489,16 @@ extern "C" qboolean GLX_Renderer_StreamDrawAllowsMaterial( int flags, unsigned i
 		tcGen0, tcGen1, texMods0, texMods1, texModTypes0, texModTypes1,
 		texModSequence0, texModSequence1, rgbWaveFunc, alphaWaveFunc,
 		texModWaveFuncs0, texModWaveFuncs1, fogAdjust, materialCombine, fogPass );
+}
+
+extern "C" qboolean GLX_Renderer_BeginAsyncFrame( qboolean allow )
+{
+	return glx::g_module.BeginAsyncFrame( allow );
+}
+
+extern "C" qboolean GLX_Renderer_IQMRanges( glxIQMRanges_t *ranges )
+{
+	return glx::g_module.IQMRanges( ranges );
 }
 
 extern "C" qboolean GLX_Renderer_StreamReserve( int bytes, int alignment, glxStreamReservation_t *reservation )

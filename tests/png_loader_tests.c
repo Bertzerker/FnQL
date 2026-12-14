@@ -10,6 +10,7 @@ General Public License version 2 or (at your option) any later version.
 #include "../code/qcommon/q_shared.h"
 #include "../code/renderercommon/tr_public.h"
 
+#include "../code/renderercommon/tr_vector.h"
 #include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -309,6 +310,32 @@ static void TestTinyRGBA(void) {
 	CHECK(ActiveAllocations() == 0);
 }
 
+static void TestCachedSourceTag(void) {
+	static const byte raw[] = { 0, 0x11, 0x22, 0x33, 0x44 };
+	static const byte tag[] = "fnql_svg\0" "1234567890abcdef";
+	pngFixture_t fixture;
+	byte *pic = NULL;
+	int w, h;
+
+	currentTest = "cached PNG source and size checked on decode";
+	BeginPNG(&fixture, 1, 1, 8, 6, 0);
+	AppendChunk(&fixture, "tEXt", tag, sizeof(tag) - 1);
+	AppendStoredIDAT(&fixture, raw, sizeof(raw));
+	FinishPNG(&fixture);
+	readFixture = &fixture;
+	R_LoadTaggedPNG("memory.png", &pic, &w, &h, 1, 1, "1234567890abcdef");
+	CHECK(pic && w == 1 && h == 1);
+	if (pic) StubFree(pic);
+	R_LoadTaggedPNG("memory.png", &pic, &w, &h, 1, 1, "1234567890abcdee");
+	CHECK(!pic && !w && !h);
+	R_LoadTaggedPNG("memory.png", &pic, &w, &h, 2, 1, "1234567890abcdef");
+	CHECK(!pic && !w && !h);
+	--fixture.length;
+	R_LoadTaggedPNG("memory.png", &pic, &w, &h, 1, 1, "1234567890abcdef");
+	CHECK(!pic && !w && !h);
+	CHECK(fileStorage == NULL && ActiveAllocations() == 0);
+}
+
 static void TestZeroLengthChunksConsumeCRC(void) {
 	static const byte raw[] = { 0, 0x51, 0x62, 0x73, 0x84 };
 	pngFixture_t fixture;
@@ -427,6 +454,7 @@ int main(void) {
 	ri.FS_FreeFile = StubFSFreeFile;
 
 	TestTinyRGBA();
+	TestCachedSourceTag();
 	TestZeroLengthChunksConsumeCRC();
 	TestTinyAdam7RGBA();
 	TestOversizedPalette();

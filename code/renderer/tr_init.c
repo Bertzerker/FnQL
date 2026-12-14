@@ -22,6 +22,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // tr_init.c -- functions that are not called every frame
 
 #include "tr_local.h"
+#include "../renderercommon/tr_baked_lighting.h"
 #include "tr_glx_compat.h"
 #include "../renderercommon/tr_fnq3_bloom_config.h"
 #include "../renderercommon/tr_ql_lighting_config.h"
@@ -79,6 +80,9 @@ cvar_t	*r_neatsky;
 cvar_t	*r_drawSun;
 cvar_t	*r_dynamiclight;
 cvar_t	*r_depthFade;
+#ifdef RENDERER_GLX
+cvar_t *r_ssao, *r_ssaoStrength, *r_ssaoRadius;
+#endif
 cvar_t	*r_globalFog;
 cvar_t	*r_globalFogStrength;
 cvar_t	*r_underwater;
@@ -115,7 +119,11 @@ cvar_t	*r_dlightShadowCasterNormalBias;
 cvar_t	*r_dlightShadowFilter;
 cvar_t	*r_dlightShadowMaxLights;
 cvar_t	*r_dlightShadowResolution;
+#ifdef RENDERER_GLX
+int glxPointAtlasLimit;
+#endif
 cvar_t	*r_dlightShadowDebug;
+cvar_t	*r_dlightShadowPVS;
 cvar_t	*r_spotShadows;
 cvar_t	*r_spotShadowMaxLights;
 cvar_t	*r_spotShadowResolution;
@@ -139,7 +147,21 @@ cvar_t	*r_surfaceLightProxyShadows;
 cvar_t	*r_surfaceLightProxyShadowMaxLights;
 cvar_t	*r_surfaceLightProxyDebug;
 cvar_t	*r_csmShadows;
+#ifdef RENDERER_GLX
+cvar_t *r_iqmWorkers;
+cvar_t *r_glxLightShadowFastPath;
+cvar_t *r_glxCsmReceiverFastPath;
+cvar_t *r_glxCsmWorldVbo;
+cvar_t *r_glxSunCoverage;
+cvar_t *r_glxSunPlan;
+cvar_t *r_glxSunInterior;
+cvar_t *r_glxIQMDrawBatch;
+cvar_t *r_glxBufferedArrays;
+cvar_t *r_glxLitBatch;
+cvar_t *r_glxIQMGroup;
+#endif
 cvar_t	*r_csmWorldCache;
+cvar_t	*r_shadowReuse;
 cvar_t	*r_csmFastPath;
 cvar_t	*r_csmCascadeCount;
 cvar_t	*r_csmMaxDistance;
@@ -250,6 +272,11 @@ cvar_t	*r_drawBuffer;
 cvar_t	*r_lightmap;
 cvar_t	*r_vertexLight;
 cvar_t	*r_shadows;
+cvar_t *r_stencilIQM;
+cvar_t *r_stencilEdges;
+cvar_t *r_stencilSeams;
+cvar_t *r_stencilStats;
+cvar_t *r_stencilTransfer;
 cvar_t	*r_flares;
 qboolean r_flaresFboEnabled;
 cvar_t	*r_nobind;
@@ -495,6 +522,11 @@ static void R_InitExtensions( void )
 	// OpenGL driver constants
 	qglGetIntegerv( GL_MAX_TEXTURE_SIZE, &max_texture_size );
 	glConfig.maxTextureSize = max_texture_size;
+#ifdef RENDERER_GLX
+	// Depth attachments never go through ResampleTexture's 2048-wide scratch.
+	// Limit a 32-bit point atlas to 256 MiB even on 16K/32K hardware.
+	glxPointAtlasLimit = Com_Clamp( 0, 8192, max_texture_size );
+#endif
 
 	// stubbed or broken drivers may have reported 0...
 	if ( glConfig.maxTextureSize <= 0 )
@@ -2597,6 +2629,7 @@ static void R_Register( void )
 	R_QLRegisterRendererCvars();
 	R_MigrateQLLightingConfig();
 	R_MigrateFnQ3BloomConfig();
+	R_InitVector();
 
 	// make sure all the commands added here are also removed in R_Shutdown
 	ri.Cmd_AddCommand( "imagelist", R_ImageList_f );
@@ -2713,6 +2746,17 @@ static void R_Register( void )
 	r_depthFade = ri.Cvar_Get( "r_depthFade", "1", CVAR_ARCHIVE_ND | CVAR_LATCH );
 	ri.Cvar_CheckRange( r_depthFade, "0", "1", CV_INTEGER );
 	ri.Cvar_SetDescription( r_depthFade, "Softens intersections between translucent particles and world geometry when the renderer supports depth-fade sampling." );
+#ifdef RENDERER_GLX
+	r_ssao = ri.Cvar_Get( "r_ssao", "0", CVAR_ARCHIVE_ND );
+	ri.Cvar_CheckRange( r_ssao, "0", "1", CV_INTEGER );
+	ri.Cvar_SetDescription( r_ssao, "Half-resolution screen-space ambient occlusion on opaque scenes. Requires a scene FBO with readable depth and GLSL." );
+	r_ssaoStrength = ri.Cvar_Get( "r_ssaoStrength", "0.35", CVAR_ARCHIVE_ND );
+	ri.Cvar_CheckRange( r_ssaoStrength, "0", "1", CV_FLOAT );
+	ri.Cvar_SetDescription( r_ssaoStrength, "Maximum darkening from screen-space ambient occlusion. Zero skips the pass." );
+	r_ssaoRadius = ri.Cvar_Get( "r_ssaoRadius", "24", CVAR_ARCHIVE_ND );
+	ri.Cvar_CheckRange( r_ssaoRadius, "2", "128", CV_FLOAT );
+	ri.Cvar_SetDescription( r_ssaoRadius, "Ambient occlusion search radius in world units." );
+#endif
 	r_globalFog = ri.Cvar_Get( "r_globalFog", "0", CVAR_ARCHIVE_ND | CVAR_LATCH );
 	ri.Cvar_CheckRange( r_globalFog, "0", "1", CV_INTEGER );
 	ri.Cvar_SetDescription( r_globalFog, "Enable optional visual-only global fog from maps/<map>.fog on the OpenGL-lineage and Vulkan renderers. Requires r_fbo 1 and vid_restart." );
@@ -2846,6 +2890,11 @@ static void R_Register( void )
 	ri.Cvar_CheckRange( r_dlightShadowDebug, "0", "1", CV_INTEGER );
 	ri.Cvar_SetDescription( r_dlightShadowDebug, "Prints dynamic-light shadow planning counters each frame." );
 	ri.Cvar_SetGroup( r_dlightShadowDebug, CVG_RENDERER );
+
+	r_dlightShadowPVS = ri.Cvar_Get( "r_dlightShadowPVS", "1", CVAR_TEMP );
+	ri.Cvar_CheckRange( r_dlightShadowPVS, "0", "1", CV_INTEGER );
+	ri.Cvar_SetDescription( r_dlightShadowPVS, "Cull static point-light shadow casters outside the light's BSP visibility set. Uses the radius alone when visibility is uncertain." );
+	ri.Cvar_SetGroup( r_dlightShadowPVS, CVG_RENDERER );
 	r_spotShadows = ri.Cvar_Get( "r_spotShadows", "0", CVAR_ARCHIVE_ND | CVAR_LATCH );
 	ri.Cvar_CheckRange( r_spotShadows, "0", "1", CV_INTEGER );
 	ri.Cvar_SetDescription( r_spotShadows, "Enables planning for the 2D spotlight shadow atlas used by sidecar spot lights and surfacelight proxies." );
@@ -2923,10 +2972,49 @@ static void R_Register( void )
 	r_csmShadows = ri.Cvar_Get( "r_csmShadows", "0", CVAR_ARCHIVE_ND | CVAR_LATCH );
 	r_csmFastPath = ri.Cvar_Get( "r_csmFastPath", "1", CVAR_TEMP );
 	ri.Cvar_CheckRange( r_csmFastPath, "0", "1", CV_INTEGER );
-	ri.Cvar_SetDescription( r_csmFastPath, "Use GPU sun depth bias and skip IQM receivers outside their cascade." );
+	ri.Cvar_SetDescription( r_csmFastPath, "Use GPU sun depth bias, compatible IQM sun casters and receiver culling." );
+#ifdef RENDERER_GLX
+	r_glxCsmReceiverFastPath = ri.Cvar_Get( "r_glxCsmReceiverFastPath", "1", CVAR_TEMP );
+	ri.Cvar_CheckRange( r_glxCsmReceiverFastPath, "0", "1", CV_INTEGER );
+	ri.Cvar_SetDescription( r_glxCsmReceiverFastPath, "Optimize GLX sun shadow receivers without changing the caster atlas or sampling quality." );
+	r_glxIQMGroup = ri.Cvar_Get( "r_glxIQMGroup", "1", CVAR_TEMP );
+	ri.Cvar_CheckRange( r_glxIQMGroup, "0", "2", CV_INTEGER );
+	ri.Cvar_SetDescription( r_glxIQMGroup, "IQM outfits with batching enabled: 0 original, 1 reuse geometry and group adjacent sections, 2 reuse only (original order)." );
+	r_glxLitBatch = ri.Cvar_Get( "r_glxLitBatch", "1", CVAR_TEMP );
+	ri.Cvar_CheckRange( r_glxLitBatch, "0", "1", CV_INTEGER );
+	ri.Cvar_SetDescription( r_glxLitBatch, "Combine adjacent static world receivers with matching per-light state." );
+	r_glxBufferedArrays = ri.Cvar_Get( "r_glxBufferedArrays", "2", CVAR_TEMP );
+	ri.Cvar_CheckRange( r_glxBufferedArrays, "0", "2", CV_INTEGER );
+	ri.Cvar_SetDescription( r_glxBufferedArrays, "Buffer eligible 3D client arrays and fog overlays during asynchronous GLX submission. 0 off, 1 on, 2 only with swap interval zero." );
+	r_glxIQMDrawBatch = ri.Cvar_Get( "r_glxIQMDrawBatch", "1", CVAR_TEMP );
+	ri.Cvar_CheckRange( r_glxIQMDrawBatch, "0", "2", CV_INTEGER );
+	ri.Cvar_SetDescription( r_glxIQMDrawBatch, "Larger compatible GLX IQM batches: 0 off, 1 for sun shadows and selected outfits, 2 for all eligible views." );
+	r_glxCsmWorldVbo = ri.Cvar_Get( "r_glxCsmWorldVbo", "1", CVAR_TEMP );
+	r_glxSunCoverage = ri.Cvar_Get( "r_glxSunCoverage", "1", CVAR_TEMP );
+	ri.Cvar_CheckRange( r_glxSunCoverage, "0", "1", CV_INTEGER );
+	ri.Cvar_SetDescription( r_glxSunCoverage, "Skip IQM sun depth outside the conservatively filtered receiver footprint." );
+	r_glxSunPlan = ri.Cvar_Get( "r_glxSunPlan", "1", CVAR_TEMP );
+	ri.Cvar_CheckRange( r_glxSunPlan, "0", "1", CV_INTEGER );
+	ri.Cvar_SetDescription( r_glxSunPlan, "Reuse receiver eligibility and split tests within the current GLX sun view." );
+	r_glxSunInterior = ri.Cvar_Get( "r_glxSunInterior", "1", CVAR_TEMP );
+	ri.Cvar_CheckRange( r_glxSunInterior, "0", "1", CV_INTEGER );
+	ri.Cvar_SetDescription( r_glxSunInterior, "Use a shorter sun filter on static surfaces proven to be outside all fade regions." );
+	ri.Cvar_CheckRange( r_glxCsmWorldVbo, "0", "1", CV_INTEGER );
+	ri.Cvar_SetDescription( r_glxCsmWorldVbo, "Batch static sun casters from the GLX world vertex buffer." );
+	r_glxLightShadowFastPath = ri.Cvar_Get( "r_glxLightShadowFastPath", "1", CVAR_TEMP );
+	ri.Cvar_CheckRange( r_glxLightShadowFastPath, "0", "1", CV_INTEGER );
+	ri.Cvar_SetDescription( r_glxLightShadowFastPath, "Batch point-light world casters and use GPU depth bias on IQM light casters. Does not change shadow resolution." );
+	r_iqmWorkers = ri.Cvar_Get( "r_iqmWorkers", "3", CVAR_TEMP );
+	ri.Cvar_CheckRange( r_iqmWorkers, "0", "3", CV_INTEGER );
+	ri.Cvar_SetDescription( r_iqmWorkers, "Helper threads for view-local IQM skinning. Zero uses serial pose evaluation." );
+#endif
+	r_shadowReuse = ri.Cvar_Get( "r_shadowReuse", "7", CVAR_TEMP );
+	ri.Cvar_CheckRange( r_shadowReuse, "0", "7", CV_INTEGER );
+	ri.Cvar_SetDescription( r_shadowReuse, "Shadow reuse mask. 1 sun regions, 2 point light face lists, 4 reuse IQM depth bindings and GLX uniforms, 0 reference." );
+	R_RegisterBakedLighting();
 	r_csmWorldCache = ri.Cvar_Get( "r_csmWorldCache", "1", CVAR_ARCHIVE_ND );
-	ri.Cvar_CheckRange( r_csmWorldCache, "0", "1", CV_INTEGER );
-	ri.Cvar_SetDescription( r_csmWorldCache, "Reuse static BSP sun depth per cascade before drawing moving shadow casters." );
+	ri.Cvar_CheckRange( r_csmWorldCache, "0", "2", CV_INTEGER );
+	ri.Cvar_SetDescription( r_csmWorldCache, "Static sun depth: 0 off, 1 camera grid, 2 world-fixed outer cascade with normal near splits." );
 	ri.Cvar_CheckRange( r_csmShadows, "0", "1", CV_INTEGER );
 	ri.Cvar_SetDescription( r_csmShadows, "Enables sky-sun cascaded shadow maps for opaque world geometry, entity models, and brush models." );
 	ri.Cvar_SetGroup( r_csmShadows, CVG_RENDERER );
@@ -3269,7 +3357,12 @@ static void R_Register( void )
 	ri.Cvar_SetDescription( r_flareCoeff, "Coefficient for the light flare intensity falloff function. Requires \\r_flares 1 or 2." );
 
 	r_skipBackEnd = ri.Cvar_Get ("r_skipBackEnd", "0", CVAR_CHEAT);
+#ifdef RENDERER_GLX
+	ri.Cvar_SetDescription( ri.Cvar_Get( "r_headlessBenchmark", "0", CVAR_TEMP ),
+		"Windowless benchmark (com_headless 2): 0 normal, 1 offscreen, 2 include back-buffer postprocessing." );
+#else
 	ri.Cvar_Get( "r_headlessBenchmark", "0", CVAR_TEMP );
+#endif
 	ri.Cvar_SetDescription( r_skipBackEnd, "Skips loading rendering backend." );
 
 	r_lodscale = ri.Cvar_Get( "r_lodscale", "5", CVAR_CHEAT );
@@ -3313,6 +3406,21 @@ static void R_Register( void )
 	r_noportals = ri.Cvar_Get( "r_noportals", "0", 0 );
 	ri.Cvar_SetDescription(r_noportals, "Disables in-game portals, valid values: 0: Portals enabled\n 1: Portals disabled\n 2: Portals and mirrors disabled" );
 	r_shadows = ri.Cvar_Get( "cg_shadows", "1", 0 );
+	r_stencilIQM = ri.Cvar_Get( "r_stencilIQM", "1", CVAR_TEMP );
+	ri.Cvar_CheckRange( r_stencilIQM, "0", "1", CV_INTEGER );
+	ri.Cvar_SetDescription( r_stencilIQM, "Use position-only IQM stencil draws and allow shared view skinning with r_iqmWorkers on Win64." );
+	r_stencilEdges = ri.Cvar_Get( "r_stencilEdges", "2", CVAR_TEMP );
+	ri.Cvar_CheckRange( r_stencilEdges, "0", "2", CV_INTEGER );
+	ri.Cvar_SetDescription( r_stencilEdges, "IQM stencil edges: 0 rebuild, 1 cached neighbors, 2 also compute silhouettes during Win64 skin jobs." );
+	r_stencilSeams = ri.Cvar_Get( "r_stencilSeams", "0", CVAR_TEMP | CVAR_LATCH );
+	ri.Cvar_CheckRange( r_stencilSeams, "0", "1", CV_INTEGER );
+	ri.Cvar_SetDescription( r_stencilSeams, "Experimental: pair unambiguous animated IQM shadow seams at model load. Requires vid_restart." );
+	r_stencilTransfer = ri.Cvar_Get( "r_stencilTransfer", "-1", CVAR_TEMP );
+	ri.Cvar_CheckRange( r_stencilTransfer, "-1", "15", CV_INTEGER );
+	ri.Cvar_SetDescription( r_stencilTransfer, "Stencil transfer: -1 auto (11), 0 original. Add flags: 1 compact uploads, 2 omit unused vertices, 4 share identical positions with 2, 8 GLX IQM buffer with 1." );
+	r_stencilStats = ri.Cvar_Get( "r_stencilStats", "0", CVAR_TEMP );
+	ri.Cvar_CheckRange( r_stencilStats, "0", "2", CV_INTEGER );
+	ri.Cvar_SetDescription( r_stencilStats, "Capture up to 1024 main views. 1 times frame intervals, 2 adds CPU diagnostics. Set to 0 in game to print." );
 
 	r_marksOnTriangleMeshes = ri.Cvar_Get("r_marksOnTriangleMeshes", "0", CVAR_ARCHIVE_ND );
 	ri.Cvar_SetDescription( r_marksOnTriangleMeshes, "Enables impact marks on triangle mesh surfaces (ie: MD3 models.) Requires impact marks to be enabled in the game code." );
@@ -3499,6 +3607,7 @@ void R_Init( void ) {
 	ri.Cvar_Set( "r_qlOcclusionQueries", qglGenQueriesARB ? "1" : "0" );
 
 	R_InitImages();
+	R_PrepareVectorPNGs();
 
 	VarInfo();
 
@@ -3552,6 +3661,7 @@ static void RE_Shutdown( refShutdownCode_t code ) {
 	//}
 
 	R_DoneFreeType();
+	R_ShutdownVector();
 
 	GLX_CompatShutdown( code );
 
@@ -3593,6 +3703,7 @@ Touch all images to make sure they are resident (probably obsolete on modern sys
 =============
 */
 static void RE_EndRegistration( void ) {
+	R_EndVectorRegistration();
 	//FBO_BindMain(); // otherwise we may draw images to the back buffer
 	//R_IssuePendingRenderCommands();
 	//if ( !ri.Sys_LowPhysicalMemory() ) {

@@ -119,6 +119,8 @@ class DlightShadowBiasTests(unittest.TestCase):
         )
         self.assertIn("cachedViewCount == tr.shadowManager.viewCount", cache)
         self.assertIn("cachedAtlasGeneration == atlasGeneration", cache)
+        self.assertIn("cachedWorld == ( backEnd.currentEntity == &tr.worldEntity )", cache)
+        self.assertIn("cachedWorld = backEnd.currentEntity == &tr.worldEntity", cache)
         self.assertIn(
             "cachedFrameCount = backEnd.viewParms.frameCount;",
             cache,
@@ -186,7 +188,8 @@ class DlightShadowBiasTests(unittest.TestCase):
                 source = read_text(path)
                 self.assertNotIn("RB_DlightShadowFaceHasCasters", source)
                 self.assertIn(
-                    "surfaces = RB_RenderDlightShadowCasters( dl );",
+                    ("surfaces = RB_RenderDlightShadowCasters( dl );"
+                     if "rendererrtx" in path else "surfaces = RB_RenderDlightShadowCasters( dl, face );"),
                     source,
                 )
 

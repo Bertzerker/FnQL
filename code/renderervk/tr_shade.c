@@ -22,6 +22,11 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // tr_shade.c
 
 #include "tr_local.h"
+#include "../renderercommon/tr_baked_lighting.h"
+
+#ifdef USE_PMLIGHT
+#include "../renderercommon/tr_shadow_bindings.h"
+#endif
 
 /*
 
@@ -359,6 +364,8 @@ void RB_BeginSurface( shader_t *shader, int fogNum ) {
 
 	tess.numIndexes = 0;
 	tess.numVertexes = 0;
+	tess.iqmVertexes = 0;
+	tess.iqmIndexes = tess.iqmSections = 0;
 	tess.shader = state;
 	tess.liquidContentFlags = shader->contentFlags | state->contentFlags;
 	tess.liquidSort = shader->sort;
@@ -377,6 +384,34 @@ void RB_BeginSurface( shader_t *shader, int fogNum ) {
 }
 
 #ifdef USE_PMLIGHT
+#include "../renderercommon/tr_shadow_bias_simd.h"
+
+// Keep the IQM attribute writer and the draw path on the same predicate.
+qboolean RB_UsesDepthOnlyCaster( void )
+{
+#ifdef USE_VULKAN
+	return ( backEnd.viewParms.passFlags & VPF_DLIGHT_SHADOW ) &&
+		tess.shader && tess.shader == tr.defaultShader && !tess.dlightPass &&
+		( vk.renderPassIndex == RENDER_PASS_DLIGHT_SHADOW ||
+		  vk.renderPassIndex == RENDER_PASS_SPOT_SHADOW ||
+		  vk.renderPassIndex == RENDER_PASS_CSM_SHADOW );
+#else
+	return qfalse;
+#endif
+}
+
+static float RB_CasterNormalBias( void )
+{
+	float normalBias;
+
+	if ( tess.csmCasterPass ) {
+		normalBias = r_csmCasterNormalBias ? r_csmCasterNormalBias->value : 0.5f;
+	} else {
+		normalBias = r_dlightShadowCasterNormalBias ? r_dlightShadowCasterNormalBias->value : 0.25f;
+	}
+	return R_ShadowClampCasterNormalBias( normalBias );
+}
+
 static void RB_ApplyDlightShadowCasterNormalBias( void )
 {
 	float normalBias;
@@ -386,17 +421,22 @@ static void RB_ApplyDlightShadowCasterNormalBias( void )
 		return;
 	}
 
-	if ( tess.csmCasterPass ) {
-		normalBias = r_csmCasterNormalBias ? r_csmCasterNormalBias->value : 0.5f;
-	} else {
-		normalBias = r_dlightShadowCasterNormalBias ? r_dlightShadowCasterNormalBias->value : 0.25f;
-	}
-	normalBias = R_ShadowClampCasterNormalBias( normalBias );
+	normalBias = RB_CasterNormalBias();
 	if ( normalBias <= 0.0f ) {
 		return;
 	}
 
-	for ( i = 0; i < tess.numVertexes; i++ ) {
+	i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+	if ( !tess.csmCasterPass ) {
+		i = RB_ApplyShadowBias4( normalBias, tess.numVertexes, tess.xyz, tess.normal,
+			backEnd.or.axis, backEnd.or.origin, backEnd.viewParms.or.origin );
+	} else if ( r_csmFastPath->integer ) {
+		i = RB_ApplyShadowBias4( normalBias, tess.numVertexes, tess.xyz, tess.normal,
+			backEnd.or.axis, NULL, tr.csm.lightDirection );
+	}
+#endif
+	for ( ; i < tess.numVertexes; i++ ) {
 		vec3_t world;
 		vec3_t normalWorld;
 		vec3_t lightToVertex;
@@ -1705,7 +1745,7 @@ void VK_CSMShadowPass( void )
 	uniform.csmInvExtents[2] = 1.0f / extentZ;
 	uniform.csmInvExtents[3] = R_ShadowClampReceiverBias( tr.csm.receiverBias ) / extentX;
 
-	uniform.csmSplitAtlas[0] = cascade->splitNear;
+	uniform.csmSplitAtlas[0] = cascadeIndex ? cascade->splitNear : 0.0f;
 	uniform.csmSplitAtlas[1] = cascade->splitFar;
 	uniform.csmSplitAtlas[2] = (float)( cascadeIndex * cascadeSize ) / (float)atlasWidth;
 	uniform.csmSplitAtlas[3] = (float)cascadeSize / (float)atlasWidth;
@@ -1715,8 +1755,9 @@ void VK_CSMShadowPass( void )
 	uniform.csmShadowColor[2] = tr.csm.lightColor[2] * tr.csm.shadowStrength;
 	uniform.csmShadowColor[3] = 0.0f;
 
-	VectorCopy( backEnd.viewParms.or.axis[0], uniform.csmView );
-	uniform.csmView[3] = -DotProduct( backEnd.viewParms.or.origin, backEnd.viewParms.or.axis[0] );
+	// The receiver chooses its cascade by distance to the eye in world space.
+	VectorCopy( backEnd.viewParms.or.origin, uniform.csmView );
+	uniform.csmView[3] = R_BakedContactScale( extentX );
 
 	VK_CSMShadowFilterOffsets( &filterInner, &filterOuter );
 	uniform.texFactors[2] = filterInner;
@@ -1984,7 +2025,49 @@ void RB_StageIteratorGeneric( void )
 	{
 		RB_DeformTessGeometry();
 #ifdef USE_PMLIGHT
-		RB_ApplyDlightShadowCasterNormalBias();
+#ifdef USE_VULKAN
+		const qboolean depthOnly = RB_UsesDepthOnlyCaster();
+		shadowBinding_t *entry = depthOnly ? RB_ShadowBinding() : NULL;
+		if ( tess.csmCasterPass ) {
+			RB_TrackCSMWrites( entry ? &entry->bounds : NULL );
+		}
+		if ( !entry || !entry->buffer )
+#else
+		if ( tess.csmCasterPass ) RB_TrackCSMWrites( NULL );
+#endif
+		{
+			RB_ApplyDlightShadowCasterNormalBias();
+		}
+#ifdef USE_VULKAN
+		if ( depthOnly ) {
+			const cullType_t cull = tess.csmCasterPass ? CT_TWO_SIDED : tess.shadowCasterCullType;
+			// A zero-bias pass can share its original vec4 stream with the main view.
+			// Bias and the selected stride stay fixed across each shadow binding scope.
+			const qboolean compact = vk.compact_caster_xyz && RB_CasterNormalBias() > 0.0f;
+			if ( compact ) {
+				vk_bind_pipeline( vk.caster_compact_pipeline[cull] );
+			} else {
+				vk_bind_pipeline( vk.caster_depth_pipeline[cull] );
+			}
+			vk_bind_index();
+			if ( entry && entry->buffer ) {
+				vk_rebind_shadow_xyz( entry->buffer, entry->offset );
+				backEnd.pc.c_shadowBindingHits++;
+			} else {
+				if ( compact ) {
+					vk_bind_compact_caster_xyz();
+				} else {
+					vk_bind_geometry( TESS_XYZ );
+				}
+				if ( entry && !vk.geometry_buffer_size_new ) {
+					entry->buffer = vk.cmd->attr_buffer[0];
+					entry->offset = vk.cmd->buf_offset[0];
+				}
+			}
+			vk_draw_geometry( tess.depthRange, qtrue );
+			return;
+		}
+#endif
 #endif
 	}
 
@@ -2181,7 +2264,12 @@ void RB_EndSurface( void ) {
 	}
 
 	if ( tess.shader == tr.shadowShader ) {
+		const int64_t start = rb_stencilProfile ? ri.Microseconds() : 0;
 		RB_ShadowTessEnd();
+		if ( rb_stencilProfile ) {
+			rb_stencilProfile->volumeUs += ri.Microseconds() - start;
+			rb_stencilProfile->volumes++;
+		}
 		return;
 	}
 
@@ -2203,7 +2291,8 @@ void RB_EndSurface( void ) {
 
 #ifdef USE_PMLIGHT
 	if ( tess.csmShadowPass ) {
-		VK_CSMShadowPass();
+		R_FilterBakedReceivers();
+		if ( tess.numIndexes ) VK_CSMShadowPass();
 		tess.csmShadowPass = qfalse;
 		tess.numIndexes = 0;
 		tess.numVertexes = 0;

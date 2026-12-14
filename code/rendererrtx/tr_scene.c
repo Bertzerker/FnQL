@@ -484,6 +484,9 @@ void RE_AddRefEntityToScene( const refEntity_t *ent, qboolean intShaderTime ) {
 	backEndData->entities[r_numentities].e = *ent;
 	backEndData->entities[r_numentities].lightingCalculated = qfalse;
 	backEndData->entities[r_numentities].intShaderTime = intShaderTime;
+	backEndData->entities[r_numentities].hasVectorUV = qfalse;
+	backEndData->entities[r_numentities].vectorSize = 0;
+	backEndData->entities[r_numentities].vectorShader = NULL;
 
 	r_numentities++;
 }

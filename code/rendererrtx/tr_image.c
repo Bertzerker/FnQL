@@ -155,7 +155,8 @@ R_ImageList_f
 */
 void R_ImageList_f( void ) {
 	const image_t *image;
-	int i, estTotalSize = 0;
+	int i;
+	unsigned long long estTotalSize = 0;
 	char *name, buf[MAX_QPATH*2 + 5];
 
 	ri.Printf( PRINT_ALL, "\n -n- --w-- --h-- type  -size- --name-------\n" );
@@ -264,7 +265,7 @@ void R_ImageList_f( void ) {
 	}
 
 	ri.Printf( PRINT_ALL, " -----------------------\n" );
-	ri.Printf( PRINT_ALL, " approx %i kbytes\n", (estTotalSize + 1023) / 1024 );
+	ri.Printf( PRINT_ALL, " approx %llu kbytes\n", (estTotalSize + 1023) / 1024 );
 	ri.Printf( PRINT_ALL, " %i total images\n\n", tr.numImages );
 }
 
@@ -363,113 +364,14 @@ static void R_LightScaleTexture( byte *in, int inwidth, int inheight, qboolean o
 
 /*
 ================
-R_MipMap2
-
-Operates in place, quartering the size of the texture
-Proper linear filter
-================
-*/
-static void R_MipMap2( unsigned * const out, unsigned * const in, int inWidth, int inHeight ) {
-	int			i, j, k;
-	byte		*outpix;
-	int			inWidthMask, inHeightMask;
-	int			total;
-	int			outWidth, outHeight;
-	unsigned	*temp;
-
-	outWidth = inWidth >> 1;
-	outHeight = inHeight >> 1;
-
-	if ( out == in )
-		temp = ri.Hunk_AllocateTempMemory( outWidth * outHeight * 4 );
-	else
-		temp = out;
-
-	inWidthMask = inWidth - 1;
-	inHeightMask = inHeight - 1;
-
-	for ( i = 0 ; i < outHeight ; i++ ) {
-		for ( j = 0 ; j < outWidth ; j++ ) {
-			outpix = (byte *) ( temp + i * outWidth + j );
-			for ( k = 0 ; k < 4 ; k++ ) {
-				total = 
-					1 * ((byte *)&in[ ((i*2-1)&inHeightMask)*inWidth + ((j*2-1)&inWidthMask) ])[k] +
-					2 * ((byte *)&in[ ((i*2-1)&inHeightMask)*inWidth + ((j*2)&inWidthMask) ])[k] +
-					2 * ((byte *)&in[ ((i*2-1)&inHeightMask)*inWidth + ((j*2+1)&inWidthMask) ])[k] +
-					1 * ((byte *)&in[ ((i*2-1)&inHeightMask)*inWidth + ((j*2+2)&inWidthMask) ])[k] +
-
-					2 * ((byte *)&in[ ((i*2)&inHeightMask)*inWidth + ((j*2-1)&inWidthMask) ])[k] +
-					4 * ((byte *)&in[ ((i*2)&inHeightMask)*inWidth + ((j*2)&inWidthMask) ])[k] +
-					4 * ((byte *)&in[ ((i*2)&inHeightMask)*inWidth + ((j*2+1)&inWidthMask) ])[k] +
-					2 * ((byte *)&in[ ((i*2)&inHeightMask)*inWidth + ((j*2+2)&inWidthMask) ])[k] +
-
-					2 * ((byte *)&in[ ((i*2+1)&inHeightMask)*inWidth + ((j*2-1)&inWidthMask) ])[k] +
-					4 * ((byte *)&in[ ((i*2+1)&inHeightMask)*inWidth + ((j*2)&inWidthMask) ])[k] +
-					4 * ((byte *)&in[ ((i*2+1)&inHeightMask)*inWidth + ((j*2+1)&inWidthMask) ])[k] +
-					2 * ((byte *)&in[ ((i*2+1)&inHeightMask)*inWidth + ((j*2+2)&inWidthMask) ])[k] +
-
-					1 * ((byte *)&in[ ((i*2+2)&inHeightMask)*inWidth + ((j*2-1)&inWidthMask) ])[k] +
-					2 * ((byte *)&in[ ((i*2+2)&inHeightMask)*inWidth + ((j*2)&inWidthMask) ])[k] +
-					2 * ((byte *)&in[ ((i*2+2)&inHeightMask)*inWidth + ((j*2+1)&inWidthMask) ])[k] +
-					1 * ((byte *)&in[ ((i*2+2)&inHeightMask)*inWidth + ((j*2+2)&inWidthMask) ])[k];
-				outpix[k] = total / 36;
-			}
-		}
-	}
-
-	if ( out == in ) {
-		Com_Memcpy( out, temp, outWidth * outHeight * 4 );
-		ri.Hunk_FreeTempMemory( temp );
-	}
-}
-
-
-/*
-================
 R_MipMap
 
 Operates in place, quartering the size of the texture
 ================
 */
 static void R_MipMap( byte *out, byte *in, int width, int height ) {
-	int		i, j;
-	int		row;
-
-	if ( in == NULL )
-		return;
-
-	if ( !r_simpleMipMaps->integer ) {
-		R_MipMap2( (unsigned *)out, (unsigned *)in, width, height );
-		return;
-	}
-
-	if ( width == 1 && height == 1 ) {
-		return;
-	}
-
-	row = width * 4;
-	width >>= 1;
-	height >>= 1;
-
-	if ( width == 0 || height == 0 ) {
-		width += height;	// get largest
-		for (i=0 ; i<width ; i++, out+=4, in+=8 ) {
-			out[0] = ( in[0] + in[4] )>>1;
-			out[1] = ( in[1] + in[5] )>>1;
-			out[2] = ( in[2] + in[6] )>>1;
-			out[3] = ( in[3] + in[7] )>>1;
-		}
-		return;
-	}
-
-	for (i=0 ; i<height ; i++, in+=row) {
-		for (j=0 ; j<width ; j++, out+=4, in+=8) {
-			out[0] = (in[0] + in[4] + in[row+0] + in[row+4])>>2;
-			out[1] = (in[1] + in[5] + in[row+1] + in[row+5])>>2;
-			out[2] = (in[2] + in[6] + in[row+2] + in[row+6])>>2;
-			out[3] = (in[3] + in[7] + in[row+3] + in[row+7])>>2;
-		}
-	}
+	R_VectorMipMapRGBA( out, in, width, height,
+		( r_simpleMipMaps && r_simpleMipMaps->integer ) ? qtrue : qfalse );
 }
 
 
@@ -1058,6 +960,7 @@ image_t *R_CreateImage( const char *name, const char *name2, byte *pic, int widt
 	image->flags = flags;
 	image->width = width;
 	image->height = height;
+	image->vectorAssetId = -1;
 	image->colorSpace = R_ImageColorSpaceForFlags( image->imgName, image->flags );
 
 	if ( namelen > 6 && Q_stristr( image->imgName, "maps/" ) == image->imgName && Q_stristr( image->imgName + 6, "/lm_" ) != NULL ) {
@@ -1164,6 +1067,7 @@ typedef struct
 // when there are multiple images of different formats available
 static const imageExtToLoaderMap_t imageLoaders[] =
 {
+	{ "svg",  R_LoadSVG },
 	{ "png",  R_LoadPNG },
 	{ "tga",  R_LoadTGA },
 	{ "jpg",  R_LoadJPG },
@@ -1374,10 +1278,38 @@ image_t	*R_FindImageFile( const char *name, imgFlags_t flags )
 	}
 
 	//
+	// check for a vector (.svg) or resolution-converted PNG asset on 2D/UI/icon/world paths
+	//
+	if ( name[0] != '*' && !( flags & IMGFLAG_LIGHTMAP ) ) {
+		int vectorId = -1;
+		if ( R_VectorTryLoadImageEx( name, flags, qfalse, &pic, &width, &height, &vectorId ) && pic ) {
+			COM_StripExtension( name, strippedName, sizeof( strippedName ) );
+			image = R_CreateImage( name, va( "%s.svg", strippedName ), pic, width, height,
+				R_VectorAdjustImageFlags( name, flags ) );
+			ri.Free( pic );
+			if ( image ) {
+				image->vectorAssetId = vectorId;
+			}
+			return image;
+		}
+	}
+
+	//
 	// load the pic from disk
 	//
 	localName = R_LoadImage( name, &pic, &width, &height );
 	if ( pic == NULL ) {
+		int vectorId = -1;
+		if ( R_VectorTryLoadImageEx( name, flags, qtrue, &pic, &width, &height, &vectorId ) && pic ) {
+			COM_StripExtension( name, strippedName, sizeof( strippedName ) );
+			image = R_CreateImage( name, va( "%s.svg", strippedName ), pic, width, height,
+				R_VectorAdjustImageFlags( name, flags ) );
+			ri.Free( pic );
+			if ( image ) {
+				image->vectorAssetId = vectorId;
+			}
+			return image;
+		}
 		return NULL;
 	}
 
@@ -1817,6 +1749,8 @@ void R_DeleteTextures( void ) {
 
 	image_t *img;
 	int i;
+
+	R_VectorResetAtlas();
 
 #ifdef USE_VULKAN
 	vk_wait_idle();

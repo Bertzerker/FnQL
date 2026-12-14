@@ -1,4 +1,5 @@
 #include "tr_local.h"
+#include "../renderercommon/tr_baked_lighting.h"
 #include "tr_common.h"
 #include "tr_glx_compat.h"
 #include "../renderercommon/tr_menu_blur.h"
@@ -48,6 +49,12 @@ static qboolean csmShadowProgramsCompiled = qfalse;
 static qboolean dlightShadowCasterVPCompiled = qfalse;
 static qboolean csmCasterVPCompiled = qfalse;
 #ifdef RENDERER_GLX
+static qboolean iqmLightCasterVPCompiled;
+#ifdef USE_PMLIGHT
+static qboolean glxSunFilterRequested;
+static qboolean glxSunFilterPacked;
+static qboolean glxSunInteriorCompiled;
+#endif
 typedef void (APIENTRY *PFNGLXCSMUSEPROGRAMPROC)( GLuint program );
 static PFNGLXCSMUSEPROGRAMPROC glxCsmUseProgram;
 #endif
@@ -842,7 +849,8 @@ static qboolean GLX_TryStreamDrawPMLightPass( int numIndexes, const glIndex_t *i
 	unsigned int oldElementArrayBuffer = 0;
 
 	if ( !GLX_CompatStreamDrawEnabled() ) {
-		return qfalse;
+		return GLX_DrawIQM( CLS_TEXCOORD_ARRAY | CLS_NORMAL_ARRAY, numIndexes, indexes,
+			GLX_STAGE_DLIGHT_MAP | GLX_STAGE_ST0, GLX_PMLightMaskForCurrentLight() );
 	}
 	if ( !qglBindBufferARB ) {
 		GLX_CompatRecordStreamDrawSkip( GLX_STREAM_SKIP_NO_BIND_BUFFER );
@@ -950,12 +958,18 @@ static void ARB_DrawLightingElements( int numIndexes, const glIndex_t *indexes )
 	}
 
 #ifdef RENDERER_GLX
+	backEnd.pc.c_litOtherDraws++;
+	backEnd.pc.c_litOtherIndexes += numIndexes;
 	glxStreamedDraw = GLX_TryStreamDrawPMLightPass( numIndexes, indexes );
 #endif
 	if ( glxStreamedDraw ) {
 		return;
 	}
 
+	// Only set up and lock CPU pointers if the GPU draw falls back.
+	qglTexCoordPointer( 2, GL_FLOAT, 0, tess.svars.texcoordPtr[0] );
+	qglNormalPointer( GL_FLOAT, sizeof( tess.normal[0] ), tess.normal );
+	qglVertexPointer( 3, GL_FLOAT, sizeof( tess.xyz[0] ), tess.xyz );
 	if ( qglLockArraysEXT )
 		qglLockArraysEXT( 0, tess.numVertexes );
 
@@ -1244,6 +1258,7 @@ static qboolean GLX_LightingShadowParams( const dlight_t *dl, vec4_t dlightShado
 	static int cachedFrameCount = -1;
 	static int cachedViewCount = -1;
 	static unsigned int cachedAtlasGeneration;
+	static qboolean cachedWorld;
 	static qboolean cachedResult;
 	static vec4_t cachedShadow;
 	static vec4_t cachedAtlas;
@@ -1260,7 +1275,10 @@ static qboolean GLX_LightingShadowParams( const dlight_t *dl, vec4_t dlightShado
 	atlasGeneration = tr.shadowManager.planned ?
 		tr.shadowManager.pointAtlasPublication.generation :
 		FBO_DlightShadowAtlasGeneration();
+	// Eligibility can run before RB_RenderLitSurfList switches entity.
+	// World and model receivers have different shadow eligibility.
 	if ( !tess.dlightUpdateParams && dl == cachedLight &&
+		cachedWorld == ( backEnd.currentEntity == &tr.worldEntity ) &&
 		cachedFrameCount == backEnd.viewParms.frameCount &&
 		cachedViewCount == tr.shadowManager.viewCount &&
 		cachedAtlasGeneration == atlasGeneration ) {
@@ -1304,6 +1322,7 @@ static qboolean GLX_LightingShadowParams( const dlight_t *dl, vec4_t dlightShado
 		cachedResult = dlightShadow[0] > 0.0f && dlightShadow[1] > 0.0f && shadowStrength > 0.0f ? qtrue : qfalse;
 	}
 
+	cachedWorld = backEnd.currentEntity == &tr.worldEntity ? qtrue : qfalse;
 	cachedLight = dl;
 	cachedFrameCount = backEnd.viewParms.frameCount;
 	cachedViewCount = tr.shadowManager.viewCount;
@@ -1528,19 +1547,47 @@ qboolean ARB_DlightShadowCasterVBOBegin( const vec3_t lightOrigin )
 	return qtrue;
 }
 
-qboolean ARB_DrawCSMCaster( void )
+#ifdef RENDERER_GLX
+// Reuse the original skinned ranges for every light and face. Only the
+// light vector, entity basis and model-view-projection matrix vary.
+qboolean ARB_DrawIQMLightCaster( void )
+{
+	int i;
+	vec3_t delta;
+	qboolean drawn;
+	if ( !programCompiled || !iqmLightCasterVPCompiled ) {
+		return qfalse;
+	}
+	GL_State( GLS_DEPTHMASK_TRUE );
+	GL_Cull( tess.shadowCasterCullType );
+	ARB_ProgramEnableExt( programs[ IQM_LIGHT_CASTER_VERTEX ], 0 );
+	VectorSubtract( backEnd.or.origin, backEnd.viewParms.or.origin, delta );
+	qglProgramLocalParameter4fARB( GL_VERTEX_PROGRAM_ARB, 0,
+		delta[0], delta[1], delta[2], R_ShadowClampCasterNormalBias( r_dlightShadowCasterNormalBias->value ) );
+	for ( i = 0; i < 3; ++i ) {
+		const float *axis = backEnd.or.axis[i];
+		qglProgramLocalParameter4fARB( GL_VERTEX_PROGRAM_ARB, i + 1, axis[0], axis[1], axis[2], 0 );
+	}
+	drawn = GLX_DrawIQM( CLS_NORMAL_ARRAY, tess.numIndexes, tess.indexes, 0, 0 );
+	GL_ProgramDisable();
+	GL_ClientState( 0, CLS_NONE );
+	return drawn;
+}
+#endif
+
+qboolean ARB_CSMCasterAvailable( void )
+{
+	return r_csmFastPath->integer && programCompiled && csmCasterVPCompiled;
+}
+
+void ARB_DrawCSMCasterBatch( int worldIndexes )
 {
 	int i;
 	const float *direction = tr.csm.lightDirection;
-	if ( !r_csmFastPath->integer || !programCompiled || !csmCasterVPCompiled ) {
-		return qfalse;
-	}
 	GL_State( GLS_DEPTHMASK_TRUE );
 	GL_Cull( CT_TWO_SIDED );
 	GL_ClientState( 1, CLS_NONE );
 	GL_ClientState( 0, CLS_NORMAL_ARRAY );
-	qglVertexPointer( 3, GL_FLOAT, sizeof( tess.xyz[0] ), tess.xyz );
-	qglNormalPointer( GL_FLOAT, sizeof( tess.normal[0] ), tess.normal );
 	ARB_ProgramEnableExt( programs[ CSM_CASTER_VERTEX ], 0 );
 	qglProgramLocalParameter4fARB( GL_VERTEX_PROGRAM_ARB, 0,
 		-direction[0], -direction[1], -direction[2], R_ShadowClampCasterNormalBias( r_csmCasterNormalBias->value ) );
@@ -1548,9 +1595,31 @@ qboolean ARB_DrawCSMCaster( void )
 		const float *axis = backEnd.or.axis[i];
 		qglProgramLocalParameter4fARB( GL_VERTEX_PROGRAM_ARB, i + 1, axis[0], axis[1], axis[2], 0 );
 	}
-	R_DrawElements( tess.numIndexes, tess.indexes );
+#if defined( RENDERER_GLX ) && defined( USE_VBO )
+	if ( worldIndexes ) {
+		VBO_DrawCSMWorld( worldIndexes, qtrue, qfalse );
+	} else
+#else
+	(void)worldIndexes;
+#endif
+#ifdef RENDERER_GLX
+	if ( !GLX_DrawIQM( CLS_NORMAL_ARRAY, tess.numIndexes, tess.indexes, 0, 0 ) )
+#endif
+	{
+		qglVertexPointer( 3, GL_FLOAT, sizeof( tess.xyz[0] ), tess.xyz );
+		qglNormalPointer( GL_FLOAT, sizeof( tess.normal[0] ), tess.normal );
+		R_DrawElements( tess.numIndexes, tess.indexes );
+	}
 	GL_ProgramDisable();
 	GL_ClientState( 0, CLS_NONE );
+}
+
+qboolean ARB_DrawCSMCaster( void )
+{
+	if ( !ARB_CSMCasterAvailable() ) {
+		return qfalse;
+	}
+	ARB_DrawCSMCasterBatch( 0 );
 	return qtrue;
 }
 
@@ -1570,11 +1639,10 @@ static void ARB_CSMShadowFilterOffsets( float *inner, float *outer )
 	R_ShadowFilterOffsets( filter, inner, outer );
 }
 
-void ARB_CSMShadowPass( void )
-{
 #ifdef USE_FBO
+static qboolean ARB_SetupCSMReceiverCascade( int cascadeIndex )
+{
 	const csmCascadePlan_t *cascade;
-	vec4_t modelX, modelY, modelZ;
 	vec4_t axisX, axisY, axisZ;
 	vec4_t invExtents;
 	vec4_t splitAtlas;
@@ -1582,20 +1650,10 @@ void ARB_CSMShadowPass( void )
 	vec4_t shadowColor;
 	float filterInner, filterOuter;
 	float extentX, extentY, extentZ;
-	int cascadeIndex;
 	int cascadeSize;
 	int atlasWidth;
 	int atlasHeight;
 
-	if ( !programCompiled ||
-		( tr.shadowManager.planned ?
-			!tr.shadowManager.csmAtlasPublication.published : !FBO_CSMShadowsReady() ) ||
-		!tr.csm.enabled || tess.csmCascade < 0 ||
-		tess.csmCascade >= tr.csm.cascadeCount ) {
-		return;
-	}
-
-	cascadeIndex = tess.csmCascade;
 	cascade = &tr.csm.cascades[cascadeIndex];
 	if ( tr.shadowManager.planned ) {
 		cascadeSize = tr.shadowManager.csmAtlasPublication.tileSize;
@@ -1607,25 +1665,12 @@ void ARB_CSMShadowPass( void )
 		atlasHeight = FBO_CSMShadowAtlasHeight();
 	}
 	if ( cascadeSize <= 0 || atlasWidth <= 0 || atlasHeight <= 0 ) {
-		return;
+		return qfalse;
 	}
 
 	extentX = MAX( cascade->bounds[1][0] - cascade->bounds[0][0], 1.0f );
 	extentY = MAX( cascade->bounds[1][1] - cascade->bounds[0][1], 1.0f );
 	extentZ = MAX( cascade->bounds[1][2] - cascade->bounds[0][2], 1.0f );
-
-	modelX[0] = backEnd.or.axis[0][0];
-	modelX[1] = backEnd.or.axis[1][0];
-	modelX[2] = backEnd.or.axis[2][0];
-	modelX[3] = backEnd.or.origin[0];
-	modelY[0] = backEnd.or.axis[0][1];
-	modelY[1] = backEnd.or.axis[1][1];
-	modelY[2] = backEnd.or.axis[2][1];
-	modelY[3] = backEnd.or.origin[1];
-	modelZ[0] = backEnd.or.axis[0][2];
-	modelZ[1] = backEnd.or.axis[1][2];
-	modelZ[2] = backEnd.or.axis[2][2];
-	modelZ[3] = backEnd.or.origin[2];
 
 	VectorCopy( cascade->axis[0], axisX );
 	axisX[3] = cascade->bounds[0][0];
@@ -1649,23 +1694,10 @@ void ARB_CSMShadowPass( void )
 	shadowColor[0] = tr.csm.lightColor[0] * tr.csm.shadowStrength;
 	shadowColor[1] = tr.csm.lightColor[1] * tr.csm.shadowStrength;
 	shadowColor[2] = tr.csm.lightColor[2] * tr.csm.shadowStrength;
-	shadowColor[3] = 0.0f;
+	shadowColor[3] = R_BakedContactScale( extentX );
 
 	ARB_CSMShadowFilterOffsets( &filterInner, &filterOuter );
 
-#ifdef RENDERER_GLX
-	GLX_CompatUnbindMaterial();
-	if ( !glxCsmUseProgram && ri.GL_GetProcAddress ) {
-		glxCsmUseProgram = (PFNGLXCSMUSEPROGRAMPROC)ri.GL_GetProcAddress( "glUseProgram" );
-	}
-	if ( glxCsmUseProgram ) {
-		glxCsmUseProgram( 0 );
-	}
-#endif
-	ARB_ProgramEnable( CSM_SHADOW_VERTEX, CSM_SHADOW_FRAGMENT );
-	qglProgramLocalParameter4fvARB( GL_VERTEX_PROGRAM_ARB, 0, modelX );
-	qglProgramLocalParameter4fvARB( GL_VERTEX_PROGRAM_ARB, 1, modelY );
-	qglProgramLocalParameter4fvARB( GL_VERTEX_PROGRAM_ARB, 2, modelZ );
 	qglProgramLocalParameter4fARB( GL_VERTEX_PROGRAM_ARB, 3,
 		backEnd.viewParms.or.origin[0], backEnd.viewParms.or.origin[1], backEnd.viewParms.or.origin[2], 0 );
 	qglProgramLocalParameter4fARB( GL_FRAGMENT_PROGRAM_ARB, 7,
@@ -1678,9 +1710,88 @@ void ARB_CSMShadowPass( void )
 	qglProgramLocalParameter4fvARB( GL_FRAGMENT_PROGRAM_ARB, 3, invExtents );
 	qglProgramLocalParameter4fvARB( GL_FRAGMENT_PROGRAM_ARB, 4, splitAtlas );
 	qglProgramLocalParameter4fvARB( GL_FRAGMENT_PROGRAM_ARB, 5, shadowColor );
-	qglProgramLocalParameter4fARB( GL_FRAGMENT_PROGRAM_ARB, 6,
-		1.0f / (float)atlasWidth, 1.0f / (float)atlasHeight, filterInner, filterOuter );
+#ifdef RENDERER_GLX
+	// Opposite sample pairs share one constant per cascade. Keep the
+	// reciprocal rounded to float before multiplying, as in the fragment path.
+	if ( glxSunFilterPacked ) {
+		const float invWidth = 1.0f / (float)atlasWidth;
+		const float invHeight = 1.0f / (float)atlasHeight;
+		qglProgramLocalParameter4fARB( GL_FRAGMENT_PROGRAM_ARB, 6,
+			-filterOuter * invWidth, -filterInner * invHeight,
+			 filterInner * invWidth, -filterOuter * invHeight );
+	} else
+#endif
+	{
+		qglProgramLocalParameter4fARB( GL_FRAGMENT_PROGRAM_ARB, 6,
+			1.0f / (float)atlasWidth, 1.0f / (float)atlasHeight, filterInner, filterOuter );
+	}
 
+	return qtrue;
+}
+#endif
+
+static void ARB_DrawCSMReceivers( int worldIndexes, qboolean tail )
+{
+#ifdef USE_FBO
+	vec4_t modelX, modelY, modelZ;
+	programNum program = CSM_SHADOW_FRAGMENT;
+#ifdef RENDERER_GLX
+	const qboolean interior = tail && glxSunInteriorCompiled && glxSunFilterPacked &&
+		r_glxSunInterior->integer && !r_shadowCorrectness->integer;
+	if ( interior ) program = CSM_INTERIOR_FRAGMENT;
+#else
+	(void)tail;
+#endif
+
+	if ( !programCompiled ||
+		( tr.shadowManager.planned ?
+			!tr.shadowManager.csmAtlasPublication.published : !FBO_CSMShadowsReady() ) ||
+		!tr.csm.enabled || tess.csmCascade < 0 ||
+		tess.csmCascade >= tr.csm.cascadeCount ) {
+		return;
+	}
+
+#ifdef RENDERER_GLX
+	GLX_CompatUnbindMaterial();
+	if ( !glxCsmUseProgram && ri.GL_GetProcAddress ) {
+		glxCsmUseProgram = (PFNGLXCSMUSEPROGRAMPROC)ri.GL_GetProcAddress( "glUseProgram" );
+	}
+	if ( glxCsmUseProgram ) {
+		glxCsmUseProgram( 0 );
+	}
+#endif
+	ARB_ProgramEnable( CSM_SHADOW_VERTEX, program );
+	// Only the model matrix changes between contiguous receiver draws.
+	// Program-local parameters survive rebinding the same ARB programs.
+#ifdef RENDERER_GLX
+	if ( interior || !tess.csmReceiverParamsSet || !r_glxCsmReceiverFastPath->integer )
+#endif
+	{
+		if ( !ARB_SetupCSMReceiverCascade( tess.csmCascade ) ) {
+			return;
+		}
+#ifdef RENDERER_GLX
+		// The short program is issued last and owns separate locals.
+		tess.csmReceiverParamsSet = !interior;
+#endif
+	}
+
+	modelX[0] = backEnd.or.axis[0][0];
+	modelX[1] = backEnd.or.axis[1][0];
+	modelX[2] = backEnd.or.axis[2][0];
+	modelX[3] = backEnd.or.origin[0];
+	modelY[0] = backEnd.or.axis[0][1];
+	modelY[1] = backEnd.or.axis[1][1];
+	modelY[2] = backEnd.or.axis[2][1];
+	modelY[3] = backEnd.or.origin[1];
+	modelZ[0] = backEnd.or.axis[0][2];
+	modelZ[1] = backEnd.or.axis[1][2];
+	modelZ[2] = backEnd.or.axis[2][2];
+	modelZ[3] = backEnd.or.origin[2];
+
+	qglProgramLocalParameter4fvARB( GL_VERTEX_PROGRAM_ARB, 0, modelX );
+	qglProgramLocalParameter4fvARB( GL_VERTEX_PROGRAM_ARB, 1, modelY );
+	qglProgramLocalParameter4fvARB( GL_VERTEX_PROGRAM_ARB, 2, modelZ );
 	FBO_BindCSMShadowTexture( 1 );
 	qglDisable( GL_TEXTURE_2D );
 	GL_SelectTexture( 0 );
@@ -1690,14 +1801,42 @@ void ARB_CSMShadowPass( void )
 	GL_Cull( CT_TWO_SIDED );
 	GL_ClientState( 1, CLS_NONE );
 	GL_ClientState( 0, CLS_NONE );
-	qglVertexPointer( 3, GL_FLOAT, sizeof( tess.xyz[0] ), tess.xyz );
-	R_DrawElements( tess.numIndexes, tess.indexes );
+#if defined( RENDERER_GLX ) && defined( USE_VBO )
+	if ( worldIndexes > 0 ) {
+		if ( interior && r_speeds->integer == 7 ) GLX_CompatBeginSunInterior();
+		VBO_DrawCSMWorld( worldIndexes, qfalse, tail );
+		if ( interior && r_speeds->integer == 7 ) GLX_CompatEndSunInterior();
+	} else
+#else
+	(void)worldIndexes;
+#endif
+	{
+#ifdef RENDERER_GLX
+		if ( !GLX_DrawIQM( CLS_NONE, tess.numIndexes, tess.indexes, 0, 0 ) )
+#endif
+		{
+			qglVertexPointer( 3, GL_FLOAT, sizeof( tess.xyz[0] ), tess.xyz );
+			R_DrawElements( tess.numIndexes, tess.indexes );
+		}
+	}
 	GL_SelectTexture( 1 );
 	qglDisable( GL_TEXTURE_2D );
 	GL_SelectTexture( 0 );
 	qglEnable( GL_TEXTURE_2D );
 #endif
 }
+
+void ARB_CSMShadowPass( int worldIndexes )
+{
+	ARB_DrawCSMReceivers( worldIndexes, qfalse );
+}
+
+#ifdef RENDERER_GLX
+void ARB_CSMInteriorPass( int worldIndexes )
+{
+	ARB_DrawCSMReceivers( worldIndexes, qtrue );
+}
+#endif
 
 void ARB_SetupLightParams( const shaderStage_t *pStage )
 {
@@ -1877,12 +2016,9 @@ void ARB_LightingPass( void )
 	GL_ClientState( 1, CLS_NONE );
 	GL_ClientState( 0, CLS_TEXCOORD_ARRAY | CLS_NORMAL_ARRAY );
 
-	// Since this is a single pass, prepare the array state once; the draw helper
-	// locks client arrays only when it falls back from the GLx stream path.
-
-	qglTexCoordPointer( 2, GL_FLOAT, 0, tess.svars.texcoordPtr[0] );
-	qglNormalPointer( GL_FLOAT, sizeof( tess.normal[0] ), tess.normal );
-	qglVertexPointer( 3, GL_FLOAT, sizeof( tess.xyz[0] ), tess.xyz );
+#if defined( RENDERER_GLX ) && defined( USE_VBO ) && !defined( NDEBUG )
+	VBO_AssertClientArrays( "lighting" );
+#endif
 
 #ifdef RENDERER_GLX
 	ARB_Lighting_Fast( pStage );
@@ -2060,6 +2196,51 @@ static const char *dlightShadowCasterVP = {
 	"END \n"
 };
 
+#ifdef RENDERER_GLX
+// Match RB_ApplyDlightShadowCasterNormalBias even for non-uniform axes.
+// Normalize the transformed normal and offset the untransformed position.
+// A zero light vector or degenerate normal must give zero displacement.
+static const char *iqmLightCasterVP = {
+	"!!ARBvp1.0 \n"
+	"PARAM mvp[4] = { state.matrix.mvp }; \n"
+	"PARAM delta = program.local[0]; \n"
+	"TEMP n, L, d, pos; \n"
+	"MUL n.xyz, program.local[1], vertex.normal.x; \n"
+	"MAD n.xyz, program.local[2], vertex.normal.y, n; \n"
+	"MAD n.xyz, program.local[3], vertex.normal.z, n; \n"
+	"MAD L.xyz, program.local[1], vertex.position.x, delta; \n"
+	"MAD L.xyz, program.local[2], vertex.position.y, L; \n"
+	"MAD L.xyz, program.local[3], vertex.position.z, L; \n"
+	"DP3 n.w, n, n; \n"
+	"DP3 L.w, L, L; \n"
+	"MIN d.w, n.w, L.w; \n"
+	"SGE pos.w, d.w, 1.0e-20; \n"
+	"MAX n.w, n.w, 1.0e-20; \n"
+	"MAX L.w, L.w, 1.0e-20; \n"
+	"RSQ n.w, n.w; \n"
+	"RSQ L.w, L.w; \n"
+	"MUL n.xyz, n, n.w; \n"
+	"MUL L.xyz, L, L.w; \n"
+	"DP3 d.x, n, L; \n"
+	"ABS d.y, d.x; \n"
+	"MIN d.y, d.y, 1.0; \n"
+	"MAD d.z, -d.y, 0.5, 0.75; \n"
+	"MUL d.z, d.z, delta.w; \n"
+	"SLT d.w, d.x, 0.0; \n"
+	"MAD d.w, d.w, -2.0, 1.0; \n"
+	"MUL d.z, d.z, d.w; \n"
+	"MUL d.z, d.z, n.w; \n"
+	"MUL d.z, d.z, pos.w; \n"
+	"MAD pos.xyz, vertex.normal, d.z, vertex.position; \n"
+	"MOV pos.w, 1.0; \n"
+	"DP4 result.position.x, mvp[0], pos; \n"
+	"DP4 result.position.y, mvp[1], pos; \n"
+	"DP4 result.position.z, mvp[2], pos; \n"
+	"DP4 result.position.w, mvp[3], pos; \n"
+	"END \n"
+};
+#endif
+
 static const char *csmShadowVP = {
 	"!!ARBvp1.0 \n"
 	"OPTION ARB_position_invariant; \n"
@@ -2082,7 +2263,9 @@ static const char *csmShadowVP = {
 	"END \n"
 };
 
-static const char *csmShadowFP = {
+static const char *ARB_BuildCSMShadowFP( char *program, int size, qboolean packed, qboolean interior )
+{
+	Q_strncpyz( program,
 	"!!ARBfp1.0 \n"
 	"PARAM axisX = program.local[0]; \n"
 	"PARAM axisY = program.local[1]; \n"
@@ -2094,11 +2277,15 @@ static const char *csmShadowFP = {
 	"PARAM atlas = program.local[6]; \n"
 	"PARAM one = { 1.0, 1.0, 1.0, 1.0 }; \n"
 	"PARAM zero = { 0.0, 0.0, 0.0, 0.0 }; \n"
-	"PARAM half = { 0.5, 0.5, 0.5, 0.5 }; \n"
+	"PARAM half = { 0.5, 0.5, 0.5, 0.5 }; \n", size );
+	if ( !packed ) {
+		Q_strcat( program, size,
 	"PARAM off0 = { -1.0, -1.0, 0.0, 0.0 }; \n"
 	"PARAM off1 = { 1.0, -1.0, 0.0, 0.0 }; \n"
 	"PARAM off2 = { -1.0, 1.0, 0.0, 0.0 }; \n"
-	"PARAM off3 = { 1.0, 1.0, 0.0, 0.0 }; \n"
+	"PARAM off3 = { 1.0, 1.0, 0.0, 0.0 }; \n" );
+	}
+	Q_strcat( program, size,
 	"TEMP world; \n"
 	"TEMP lightCoord; \n"
 	"TEMP uv; \n"
@@ -2118,7 +2305,16 @@ static const char *csmShadowFP = {
 	"MUL lightCoord.y, lightCoord.y, invExtents.y; \n"
 	"DP3 lightCoord.z, world, axisZ; \n"
 	"SUB lightCoord.z, lightCoord.z, axisZ.w; \n"
-	"MUL lightCoord.z, lightCoord.z, invExtents.z; \n"
+	"MUL lightCoord.z, lightCoord.z, invExtents.z; \n" );
+	// Only proven, static interior boxes can skip clipping and fading.
+	// Keep the projection in the fragment stage so the four lookup
+	// coordinates round exactly as they do on the shared boundary.
+	if ( !interior ) {
+	// KIL rejects any negative component. Retain both edges of the
+	// unit cube and use the fourth component for the radial fade.
+	Q_strcat( program, size, packed ?
+	"SUB kill.xyz, one, lightCoord; \n"
+	"MIN kill.xyz, kill, lightCoord; \n" :
 	"SGE mask.x, lightCoord.y, zero.x; \n"
 	"SGE mask.y, one.x, lightCoord.y; \n"
 	"MUL mask.x, mask.x, mask.y; \n"
@@ -2129,19 +2325,39 @@ static const char *csmShadowFP = {
 	"SGE mask.y, lightCoord.x, zero.x; \n"
 	"MUL mask.x, mask.x, mask.y; \n"
 	"SGE mask.y, one.x, lightCoord.x; \n"
-	"MUL mask.x, mask.x, mask.y; \n"
+	"MUL mask.x, mask.x, mask.y; \n" );
+	Q_strcat( program, size,
 	"DP3 mask.z, fragment.texcoord[1], fragment.texcoord[1]; \n"
 	"SUB mask.y, mask.z, splitAtlas.x; \n"
 	"SUB mask.z, splitAtlas.y, mask.z; \n"
 	"MUL_SAT mask.yz, mask, invFade.xxyx; \n"
-	"MIN mask.w, mask.y, mask.z; \n"
+	"MIN mask.w, mask.y, mask.z; \n" );
+	Q_strcat( program, size, packed ?
+	"SLT kill.w, zero.x, mask.w; \n"
+	"SUB kill.w, kill.w, half.x; \n"
+	"KIL kill; \n" :
 	"SLT mask.y, zero.x, mask.w; \n"
 	"MUL mask.x, mask.x, mask.y; \n"
 	"SUB kill.x, mask.x, half.x; \n"
-	"KIL kill.x; \n"
+	"KIL kill.x; \n" );
+	}
+	Q_strcat( program, size,
 	"MAD uv.x, lightCoord.y, splitAtlas.w, splitAtlas.z; \n"
 	"MOV uv.y, lightCoord.z; \n"
-	"SUB receiver.x, lightCoord.x, invExtents.w; \n"
+	"SUB receiver.x, lightCoord.x, invExtents.w; \n" );
+	Q_strcat( program, size, packed ?
+	"ADD offset.xy, uv, atlas.xyxy; \n"
+	"TEX sample, offset, texture[1], 2D; \n"
+	"MOV world.x, sample.x; \n"
+	"ADD offset.xy, uv, atlas.zwzw; \n"
+	"TEX sample, offset, texture[1], 2D; \n"
+	"MOV world.y, sample.x; \n"
+	"SUB offset.xy, uv, atlas.zwzw; \n"
+	"TEX sample, offset, texture[1], 2D; \n"
+	"MOV world.z, sample.x; \n"
+	"SUB offset.xy, uv, atlas.xyxy; \n"
+	"TEX sample, offset, texture[1], 2D; \n"
+	"MOV world.w, sample.x; \n" :
 	"MOV offset, off0; \n"
 	"MUL offset.x, offset.x, atlas.w; \n"
 	"MUL offset.y, offset.y, atlas.z; \n"
@@ -2150,7 +2366,7 @@ static const char *csmShadowFP = {
 	"ADD offset.x, offset.x, uv.x; \n"
 	"ADD offset.y, offset.y, uv.y; \n"
 	"TEX sample, offset, texture[1], 2D; \n"
-	"SLT occ.x, sample.x, receiver.x; \n"
+	"MOV world.x, sample.x; \n"
 	"MOV offset, off1; \n"
 	"MUL offset.x, offset.x, atlas.z; \n"
 	"MUL offset.y, offset.y, atlas.w; \n"
@@ -2159,7 +2375,7 @@ static const char *csmShadowFP = {
 	"ADD offset.x, offset.x, uv.x; \n"
 	"ADD offset.y, offset.y, uv.y; \n"
 	"TEX sample, offset, texture[1], 2D; \n"
-	"SLT occ.y, sample.x, receiver.x; \n"
+	"MOV world.y, sample.x; \n"
 	"MOV offset, off2; \n"
 	"MUL offset.x, offset.x, atlas.z; \n"
 	"MUL offset.y, offset.y, atlas.w; \n"
@@ -2168,7 +2384,7 @@ static const char *csmShadowFP = {
 	"ADD offset.x, offset.x, uv.x; \n"
 	"ADD offset.y, offset.y, uv.y; \n"
 	"TEX sample, offset, texture[1], 2D; \n"
-	"SLT occ.z, sample.x, receiver.x; \n"
+	"MOV world.z, sample.x; \n"
 	"MOV offset, off3; \n"
 	"MUL offset.x, offset.x, atlas.w; \n"
 	"MUL offset.y, offset.y, atlas.z; \n"
@@ -2177,19 +2393,30 @@ static const char *csmShadowFP = {
 	"ADD offset.x, offset.x, uv.x; \n"
 	"ADD offset.y, offset.y, uv.y; \n"
 	"TEX sample, offset, texture[1], 2D; \n"
-	"SLT occ.w, sample.x, receiver.x; \n"
+	"MOV world.w, sample.x; \n" );
+	Q_strcat( program, size,
+	// Reuse the projected position register to filter each depth tap separately.
+	"SLT occ, world, receiver.x; \n"
+	"SUB world, receiver.x, world; \n"
+	"MAD_SAT world, -world, shadowColor.w, { 3.0, 3.0, 3.0, 3.0 }; \n"
+	"MUL occ, occ, world; \n"
 	"DP4 occ.x, occ, { 0.25, 0.25, 0.25, 0.25 }; \n"
 	"MAD factor.xyz, -occ.x, shadowColor, one; \n"
 	// The passes multiply into the framebuffer. Complementary exponents
 	// preserve constant occlusion in the overlap instead of making a seam.
-	"MAX factor.xyz, factor, 0.0001; \n"
+	"MAX factor.xyz, factor, 0.0001; \n" );
+	if ( !interior ) {
+		Q_strcat( program, size,
 	"POW factor.x, factor.x, mask.w; \n"
 	"POW factor.y, factor.y, mask.w; \n"
-	"POW factor.z, factor.z, mask.w; \n"
+	"POW factor.z, factor.z, mask.w; \n" );
+	}
+	Q_strcat( program, size,
 	"MOV factor.w, one.x; \n"
 	"MOV result.color, factor; \n"
-	"END \n"
-};
+	"END \n" );
+	return program;
+}
 
 
 static const char *ARB_BuildDlightFP( char *program, int programIndex )
@@ -3570,6 +3797,10 @@ static void ARB_DeletePrograms( void )
 	underwaterCompositorActiveLogged = qfalse;
 	dlightShadowProgramsCompiled = qfalse;
 	csmShadowProgramsCompiled = qfalse;
+#if defined( RENDERER_GLX ) && defined( USE_PMLIGHT )
+	glxSunFilterPacked = qfalse;
+	glxSunInteriorCompiled = qfalse;
+#endif
 #ifdef USE_FBO
 	liquidArbProgramsCompiled = qfalse;
 #endif
@@ -3678,11 +3909,34 @@ qboolean ARB_UpdatePrograms( void )
 	}
 
 	csmShadowProgramsCompiled = qfalse;
+#ifdef RENDERER_GLX
+	glxSunFilterPacked = qfalse;
+	glxSunInteriorCompiled = qfalse;
+#endif
 	if ( glConfig.numTextureUnits > 1 ) {
-		if ( ARB_CompileProgramInternal( Vertex, csmShadowVP, programs[ CSM_SHADOW_VERTEX ], qfalse ) &&
-			ARB_CompileProgramInternal( Fragment, csmShadowFP, programs[ CSM_SHADOW_FRAGMENT ], qfalse ) ) {
-			csmShadowProgramsCompiled = qtrue;
-		} else if ( r_csmShadows && r_csmShadows->integer ) {
+		if ( ARB_CompileProgramInternal( Vertex, csmShadowVP, programs[ CSM_SHADOW_VERTEX ], qfalse ) ) {
+#ifdef RENDERER_GLX
+			// Parameter 6 must always match the program that actually compiled.
+			if ( glxSunFilterRequested ) {
+				program = ARB_BuildCSMShadowFP( buf, sizeof( buf ), qtrue, qfalse );
+				glxSunFilterPacked = ARB_CompileProgramInternal( Fragment, program, programs[ CSM_SHADOW_FRAGMENT ], qfalse );
+				csmShadowProgramsCompiled = glxSunFilterPacked;
+				if ( !glxSunFilterPacked ) {
+					ri.Printf( PRINT_WARNING, "GLX packed sun filter unavailable, retrying legacy filter\n" );
+				} else {
+					program = ARB_BuildCSMShadowFP( buf, sizeof( buf ), qtrue, qtrue );
+					glxSunInteriorCompiled = ARB_CompileProgramInternal( Fragment, program, programs[ CSM_INTERIOR_FRAGMENT ], qfalse );
+					if ( !glxSunInteriorCompiled )
+						ri.Printf( PRINT_WARNING, "GLX sun interior program unavailable, using full filter\n" );
+				}
+			}
+#endif
+			if ( !csmShadowProgramsCompiled ) {
+				program = ARB_BuildCSMShadowFP( buf, sizeof( buf ), qfalse, qfalse );
+				csmShadowProgramsCompiled = ARB_CompileProgramInternal( Fragment, program, programs[ CSM_SHADOW_FRAGMENT ], qfalse );
+			}
+		}
+		if ( !csmShadowProgramsCompiled && r_csmShadows && r_csmShadows->integer ) {
 			ri.Printf( PRINT_ALL, S_COLOR_YELLOW "WARNING: ARB sky-sun shadow programs failed; disabling r_csmShadows on GLx for this session.\n" );
 		}
 	}
@@ -3695,6 +3949,13 @@ qboolean ARB_UpdatePrograms( void )
 	}
 	dlightShadowCasterVPCompiled = ARB_CompileProgramInternal( Vertex,
 		dlightShadowCasterVP, programs[ DLIGHT_SHADOW_CASTER_VERTEX ], qfalse );
+#ifdef RENDERER_GLX
+	iqmLightCasterVPCompiled = ARB_CompileProgramInternal( Vertex,
+		iqmLightCasterVP, programs[ IQM_LIGHT_CASTER_VERTEX ], qfalse );
+	if ( !iqmLightCasterVPCompiled ) {
+		ri.Printf( PRINT_WARNING, "IQM light caster program unavailable, using CPU bias\n" );
+	}
+#endif
 #endif // USE_PMLIGHT
 
 	if ( !ARB_CompileProgram( Vertex, dummyVP, programs[ DUMMY_VERTEX ] ) )
@@ -4030,7 +4291,7 @@ static qboolean FBO_DlightShadowAtlasWanted( dlightShadowAtlasLayout_t *layout )
 
 	return R_DlightShadowAtlasLayout( correctnessMode ? 1 : r_dlightShadowMaxLights->integer,
 		r_dlightShadowResolution ? r_dlightShadowResolution->integer : 256,
-		glConfig.maxTextureSize, layout );
+		POINT_SHADOW_TEXTURE_LIMIT, layout );
 #else
 	return qfalse;
 #endif
@@ -4069,6 +4330,13 @@ static qboolean FBO_CreateDlightShadowAtlas( void )
 		FBO_CleanDlightShadowAtlas();
 		qglDrawBuffer( GL_BACK );
 		qglReadBuffer( GL_BACK );
+#ifdef RENDERER_GLX
+		// Keep the planner and the FBO in agreement on a constrained driver.
+		if ( glxPointAtlasLimit > glConfig.maxTextureSize ) {
+			glxPointAtlasLimit = MAX( glConfig.maxTextureSize, glxPointAtlasLimit / 2 );
+			return FBO_CreateDlightShadowAtlas();
+		}
+#endif
 		return qfalse;
 	}
 
@@ -4202,10 +4470,23 @@ qboolean FBO_CSMWorldAvailable( void )
 void FBO_CopyCSMWorldTile( int index, qboolean restore )
 {
 	const int size = csmShadowAtlasLayout.cascadeSize;
-	const int x = index * size;
+	int rects[2][4] = { { 0, 0, size, size } };
+	int i, count = 1;
+	if ( restore ) {
+#ifdef RENDERER_GLX
+		count = RB_GLXSunRestore( index, size, rects );
+#else
+		count = RB_CSMRestoreRegion( index, size, &rects[0][0], &rects[0][1], &rects[0][2], &rects[0][3] );
+#endif
+		if ( !count ) return;
+	}
 	// RB_SetCSMShadowView has already set the scissor for this tile.
 	FBO_Bind( restore ? GL_READ_FRAMEBUFFER : GL_DRAW_FRAMEBUFFER, csmWorldFbo );
-	qglBlitFramebuffer( x, 0, x + size, size, x, 0, x + size, size, GL_DEPTH_BUFFER_BIT, GL_NEAREST );
+	for ( i = 0; i < count; ++i ) {
+		const int x = rects[i][0] + index * size, y = rects[i][1];
+		const int w = rects[i][2], h = rects[i][3];
+		qglBlitFramebuffer( x, y, x + w, y + h, x, y, x + w, y + h, GL_DEPTH_BUFFER_BIT, GL_NEAREST );
+	}
 	FBO_Bind( GL_FRAMEBUFFER, csmShadowAtlasFbo );
 }
 
@@ -4963,7 +5244,7 @@ qboolean FBO_CSMShadowAtlasAvailable( void )
 		csmShadowAtlasLayout.cascadeSize > 0 ) ? qtrue : qfalse;
 }
 
-qboolean FBO_BeginCSMShadowAtlas( void )
+qboolean FBO_BeginCSMShadowAtlas( qboolean preserve )
 {
 	csmShadowAtlasRendered = qfalse;
 
@@ -4977,7 +5258,9 @@ qboolean FBO_BeginCSMShadowAtlas( void )
 	qglViewport( 0, 0, csmShadowAtlasLayout.width, csmShadowAtlasLayout.height );
 	qglScissor( 0, 0, csmShadowAtlasLayout.width, csmShadowAtlasLayout.height );
 	GL_State( GLS_DEFAULT );
-	qglClear( GL_DEPTH_BUFFER_BIT );
+	if ( !preserve ) {
+		qglClear( GL_DEPTH_BUFFER_BIT );
+	}
 
 	return qtrue;
 }
@@ -5113,6 +5396,10 @@ void FBO_BindCSMShadowTexture( int texUnit )
 {
 	GL_BindTexture( texUnit, FBO_CSMShadowsReady() ? csmShadowAtlasTexture : 0 );
 }
+
+#ifdef RENDERER_GLX
+#include "tr_ssao.inc"
+#endif
 
 void FBO_DrawWorldCelOutline( void )
 {
@@ -5933,7 +6220,7 @@ void FBO_MenuBlur( float strength )
 	 * holds a scene this composite may read back.  Dropping it to soften the
 	 * 2D-only connection and loading screens faulted the device on the first
 	 * such frame.  See docs/fnql/MENU_SOFT_FOCUS.md. */
-	if ( !backEnd.doneSurfaces || backEnd.framePostProcessed || ri.CL_IsMinimized() ) {
+	if ( !backEnd.doneSurfaces || backEnd.framePostProcessed || R_PostProcessMinimized() ) {
 		return;
 	}
 
@@ -6229,7 +6516,7 @@ void FBO_MotionBlur( void )
 		return;
 	}
 
-	if ( !fboEnabled || !programCompiled || !backEnd.doneSurfaces || ri.CL_IsMinimized() ||
+	if ( !fboEnabled || !programCompiled || !backEnd.doneSurfaces || R_PostProcessMinimized() ||
 		glConfig.stereoEnabled || ( r_anaglyphMode && r_anaglyphMode->integer ) ) {
 		R_MotionBlur_ResetView( &motionBlurViewState );
 		return;
@@ -6668,7 +6955,7 @@ void FBO_PostProcess( void )
 	if ( r_anaglyphMode->integer )
 		GL_ColorMask( GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE );
 
-	minimized = ri.CL_IsMinimized();
+	minimized = R_PostProcessMinimized();
 #ifdef RENDERER_GLX
 	GLX_CompatRecordPostProcessFrame( minimized,
 		( r_bloom->integer && programCompiled && qglActiveTextureARB ) ? qtrue : qfalse,
@@ -6873,6 +7160,9 @@ void QGL_DoneFBO( void )
 	if ( qglGenFramebuffers )
 	{
 		FBO_Bind(GL_FRAMEBUFFER, 0);
+#ifdef RENDERER_GLX
+		FBO_CleanSSAO();
+#endif
 		FBO_Clean(&frameBufferMS);
 		FBO_Clean(&frameBuffers[0]);
 		FBO_Clean(&frameBuffers[1]);
@@ -6975,6 +7265,9 @@ void QGL_InitFBO( void )
 	{
 		frameBufferMultiSampling = qtrue;
 		if ( r_flares->integer || ( r_depthFade && r_depthFade->integer ) ||
+#ifdef RENDERER_GLX
+			( r_ssao && r_ssao->integer ) ||
+#endif
 			( r_globalFog && r_globalFog->integer ) ||
 			( r_underwater && r_underwater->integer ) ||
 			R_CelShadingWorldActive() )
@@ -7033,6 +7326,12 @@ void QGL_InitFBO( void )
 
 void QGL_InitARB( void )
 {
+#if defined( RENDERER_GLX ) && defined( USE_PMLIGHT )
+	cvar_t *filter = ri.Cvar_Get( "r_glxSunFilterFast", "1", CVAR_TEMP );
+	ri.Cvar_CheckRange( filter, "0", "1", CV_INTEGER );
+	ri.Cvar_SetDescription( filter, "Precompute GLX sun shadow filter offsets and combine receiver clipping. Requires vid_restart." );
+	glxSunFilterRequested = filter->integer ? qtrue : qfalse;
+#endif
 	ARB_UpdatePrograms();
 #ifdef USE_FBO
 	QGL_InitFBO();

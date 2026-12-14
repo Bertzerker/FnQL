@@ -313,7 +313,20 @@ typedef struct glxProjectedDlightRecord_s {
 #define GLX_GPU_PASS_FLARE 13
 #define GLX_GPU_PASS_DLIGHT_SHADOW 14
 #define GLX_GPU_PASS_CSM_SHADOW 15
-#define GLX_GPU_PASS_COUNT 16
+#define GLX_GPU_PASS_CSM_RECEIVER 16
+#define GLX_GPU_PASS_STENCIL 17
+#define GLX_GPU_PASS_COUNT 18
+
+// Position, optional color or normal, optional UV, and compact indices.
+typedef struct glxIQMRanges_s {
+	const void *attr[3];
+	unsigned int bytes[3];
+	const unsigned int *indexes;
+	int count;
+	unsigned int buffer, offset[4];
+	int auxiliary; // Non-IQM stage or fog pass sharing this frame's storage.
+	unsigned int uploadedBytes; // BufferSubData payload including alignment for this lookup.
+} glxIQMRanges_t;
 
 typedef struct glxStreamReservation_s {
 	unsigned int buffer;

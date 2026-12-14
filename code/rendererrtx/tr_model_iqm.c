@@ -183,7 +183,8 @@ qboolean R_LoadIQM( model_t *mod, void *buffer, int filesize, const char *mod_na
 	int			i, j, k;
 	iqmTransform_t		*transform;
 	float			*mat, *matInv;
-	size_t			size, joint_names;
+	uint64_t		size;
+	size_t			joint_names;
 	byte			*dataPtr;
 	iqmData_t		*iqmData;
 	srfIQModel_t		*surface;
@@ -605,7 +606,7 @@ qboolean R_LoadIQM( model_t *mod, void *buffer, int filesize, const char *mod_na
 		size += header->num_joints * 12 * sizeof(float);	// inverse bind joint matricies
 	}
 	if( header->num_poses ) {
-		size += header->num_poses * header->num_frames * sizeof(iqmTransform_t); // pose transforms
+		size += (uint64_t)header->num_poses * header->num_frames * sizeof(iqmTransform_t); // pose transforms
 	}
 	if( header->ofs_bounds ) {
 		size += header->num_frames * 6 * sizeof(float);		// model bounds
@@ -613,8 +614,12 @@ qboolean R_LoadIQM( model_t *mod, void *buffer, int filesize, const char *mod_na
 		size += 6 * sizeof(float);							// model bounds
 	}
 
+	if ( size > INT_MAX ) {
+		return qfalse;
+	}
 	mod->type = MOD_IQM;
-	iqmData = (iqmData_t *)ri.Hunk_Alloc( size, h_low );
+	iqmData = (iqmData_t *)ri.Hunk_Alloc( (int)size, h_low );
+	mod->dataSize = (int)size;
 	mod->modelData = iqmData;
 
 	// fill header

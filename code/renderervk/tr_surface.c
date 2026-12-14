@@ -21,6 +21,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 // tr_surf.c
 #include "tr_local.h"
+#include "../renderercommon/tr_baked_lighting.h"
 
 /*
 
@@ -292,7 +293,14 @@ static void RB_SurfaceSprite( void ) {
 		VectorSubtract( vec3_origin, left, left );
 	}
 
-	RB_AddQuadStamp( backEnd.currentEntity->e.origin, left, up, backEnd.currentEntity->e.shader );
+	if ( backEnd.currentEntity->hasVectorUV ) {
+		RB_AddQuadStampExt( backEnd.currentEntity->e.origin, left, up,
+			backEnd.currentEntity->e.shader,
+			backEnd.currentEntity->vectorUV[0], backEnd.currentEntity->vectorUV[1],
+			backEnd.currentEntity->vectorUV[2], backEnd.currentEntity->vectorUV[3] );
+	} else {
+		RB_AddQuadStamp( backEnd.currentEntity->e.origin, left, up, backEnd.currentEntity->e.shader );
+	}
 }
 
 
@@ -1206,7 +1214,8 @@ static void RB_SurfaceGrid( srfGridMesh_t *cv ) {
 #ifdef USE_PMLIGHT
 	if ( ( backEnd.viewParms.passFlags & VPF_DLIGHT_SHADOW ) ||
 		( cv->vboItemIndex &&
-			( tr.mapLoading || ( tess.dlightPass && tess.shader->isStaticShader ) ) ) )
+			( tr.mapLoading || ( tess.csmShadowPass && R_BakedSunActive() && backEnd.currentEntity == &tr.worldEntity )
+				|| ( tess.dlightPass && tess.shader->isStaticShader ) ) ) )
 #else
 	if ( cv->vboItemIndex && tr.mapLoading )
 #endif

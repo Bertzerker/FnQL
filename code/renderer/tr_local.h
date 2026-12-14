@@ -50,6 +50,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../renderercommon/tr_global_fog.h"
 #include "../renderercommon/tr_liquid.h"
 #include "../renderercommon/tr_underwater.h"
+#include "../renderercommon/tr_vector.h"
 #include "tr_common.h"
 #include "iqm.h"
 #include "qgl.h"
@@ -159,7 +160,14 @@ typedef struct {
 	vec3_t		shadowLightDir;	// normalized direction towards light
 #endif
 	qboolean	intShaderTime;
+#ifdef RENDERER_GLX
+	int iqmCorrectionJoints;
+#endif
     const float *iqmCorrections;
+	qboolean	hasVectorUV;
+	float		vectorUV[4];
+	int			vectorSize;
+	struct shader_s *vectorShader;
 } trRefEntity_t;
 
 
@@ -607,6 +615,7 @@ typedef struct image_s {
 
 	GLint		internalFormat;
 	int			TMU;				// only needed for voodoo2
+	int			vectorAssetId;		// >= 0 when backed by a parsed SVG vector asset
 
 } image_t;
 
@@ -1475,6 +1484,9 @@ typedef struct srfIQModel_s {
 	int		first_vertex, num_vertexes;
 	int		first_triangle, num_triangles;
 	int		first_influence, num_influences;
+#ifdef RENDERER_GLX
+	const struct iqmStencilEdge_s *stencilEdges;
+#endif
 } srfIQModel_t;
 
 
@@ -1604,6 +1616,7 @@ typedef struct {
 	const byte	*vis;			// may be passed in by CM_LoadMap to save space
 
 	byte		*novis;			// clusterBytes of 0xff
+	qboolean	distanceLimitedVis;	// Q3Map2 may discard visible clusters past the fog range
 
 	char		*entityString;
 	const char	*entityParsePoint;
@@ -1712,6 +1725,7 @@ typedef struct {
 	int		c_lit_leafs;
 	int		c_lit_surfs;
 	int		c_lit_culls;
+	int		c_lit_range_culls;
 	int		c_lit_masks;
 	int		c_dlightShadowConsidered;
 	int		c_dlightShadowCandidates;
@@ -1780,6 +1794,12 @@ typedef struct {
 	int		msec;			// total msec for backend run
 #ifdef USE_PMLIGHT
 	int		c_lit_batches;
+#ifdef RENDERER_GLX
+	int		c_litWorldDraws, c_litWorldIndexes, c_litWorldMerged;
+	int		c_iqmGLDraws, c_iqmPosedDraws, c_iqmLayerDraws, c_iqmPosedLayers;
+	int		c_litOtherDraws, c_litOtherIndexes;
+	int		c_bufferedStages, c_bufferedFog;
+#endif
 	int		c_lit_vertices;
 	int		c_lit_indices;
 	int		c_lit_indices_latecull_in;
@@ -1796,6 +1816,8 @@ typedef struct {
 	int		c_spotShadowAtlasCacheUncacheable;
 	int		c_csmShadowAtlasSurfaces;
 	int		c_csmShadowAtlasCacheHits;
+	int		c_csmRestorePixels, c_csmRestoreTotal, c_shadowBindingHits;
+	int		c_pointFacesReused, c_pointFacesMoving, c_pointFacesTotal;
 	int		c_csmShadowAtlasCacheMisses;
 	int		c_csmShadowAtlasCacheUncacheable;
 	int		c_csmShadowAtlasMsec;
@@ -1842,6 +1864,10 @@ typedef struct {
 	qboolean	projection2D;	// if qtrue, drawstretchpic doesn't need to change modes
 	color4ub_t	color2D;
 	qboolean	doneBloom;		// done bloom this frame
+#ifdef RENDERER_GLX
+	qboolean	glxBufferClientArrays;
+	int64_t		glxFrameStart;
+#endif
 	qboolean	doneSurfaces;   // done any 3d surfaces already
 	qboolean	liquidScreenMapDone; // stable pre-fog snapshot is ready for liquid refraction
 	qboolean	framePostProcessed; // final scene postprocess has been resolved
@@ -2047,6 +2073,9 @@ extern cvar_t	*r_neatsky;				// nomip and nopicmip for skyboxes, cnq3 like look
 extern cvar_t	*r_drawSun;				// controls drawing of sun quad
 extern cvar_t	*r_dynamiclight;		// dynamic lights enabled/disabled
 extern cvar_t	*r_depthFade;			// soft-particle depth fade enabled/disabled
+#ifdef RENDERER_GLX
+extern cvar_t *r_ssao, *r_ssaoStrength, *r_ssaoRadius;
+#endif
 extern cvar_t	*r_globalFog;			// opt-in per-map screen-space global fog
 extern cvar_t	*r_globalFogStrength;	// global fog opacity multiplier
 extern cvar_t	*r_celShading;			// cel shading enabled/disabled on model entities
@@ -2079,6 +2108,8 @@ extern cvar_t	*r_dlightShadowFilter;		// 0 - 2
 extern cvar_t	*r_dlightShadowMaxLights;	// 0 - MAX_DLIGHTS
 extern cvar_t	*r_dlightShadowResolution;	// 64 - 1024
 extern cvar_t	*r_dlightShadowDebug;		// 0 - 1
+#define USE_POINT_SHADOW_PVS
+extern cvar_t	*r_dlightShadowPVS;
 extern cvar_t	*r_spotShadows;			// 0 - 1
 extern cvar_t	*r_spotShadowMaxLights;	// 0 - SPOT_SHADOW_MAX_LIGHTS
 extern cvar_t	*r_spotShadowResolution;	// 64 - 1024
@@ -2102,8 +2133,16 @@ extern cvar_t	*r_surfaceLightProxyShadowMaxLights; // 0 - MAX_DLIGHTS
 extern cvar_t	*r_surfaceLightProxyDebug;	// 0 - 1
 extern cvar_t	*r_csmShadows;			// 0 - 1
 extern cvar_t	*r_csmWorldCache;
+extern cvar_t	*r_shadowReuse;
 extern cvar_t	*r_csmFastPath;
 void RB_InvalidateCSMWorld( void );
+#include "../renderercommon/tr_shadow_write_bounds.h"
+void RB_TrackCSMWrites( csmWriteBounds_t *bounds );
+void RB_ShadowBindingScope( qboolean start );
+qboolean RB_CSMRestoreRegion( int index, int size, int *x, int *y, int *w, int *h );
+#ifdef RENDERER_GLX
+int RB_GLXSunRestore( int index, int size, int rects[2][4] );
+#endif
 extern cvar_t	*r_csmCascadeCount;		// 1 - CSM_MAX_CASCADES
 extern cvar_t	*r_csmMaxDistance;		// maximum shadowed camera distance
 extern cvar_t	*r_csmSplitLambda;		// 0.0 - 1.0
@@ -2426,31 +2465,40 @@ TESSELATOR/SHADER DECLARATIONS
 ====================================================================
 */
 
+#ifdef RENDERER_GLX
+#include "../renderercommon/tr_glx_iqm_limits.h"
+#define TESS_DRAW_VERTS (GLX_IQM_BATCH_SCALE * SHADER_MAX_VERTEXES)
+#define TESS_DRAW_INDEXES (GLX_IQM_BATCH_SCALE * SHADER_MAX_INDEXES)
+#else
+#define TESS_DRAW_VERTS SHADER_MAX_VERTEXES
+#define TESS_DRAW_INDEXES SHADER_MAX_INDEXES
+#endif
+
 typedef struct stageVars
 {
-	color4ub_t	colors[SHADER_MAX_VERTEXES];
-	vec2_t		texcoords[NUM_TEXTURE_BUNDLES][SHADER_MAX_VERTEXES];
+	color4ub_t	colors[TESS_DRAW_VERTS];
+	vec2_t		texcoords[NUM_TEXTURE_BUNDLES][TESS_DRAW_VERTS];
 	vec2_t		*texcoordPtr[NUM_TEXTURE_BUNDLES];
 } stageVars_t;
 
 typedef struct shaderCommands_s 
 {
 #pragma pack(push,16)
-	glIndex_t	indexes[SHADER_MAX_INDEXES] QALIGN(16);
-	vec4_t		xyz[SHADER_MAX_VERTEXES*2] QALIGN(16); // 2x needed for shadows
-	vec4_t		normal[SHADER_MAX_VERTEXES] QALIGN(16);
-	vec2_t		texCoords[2][SHADER_MAX_VERTEXES] QALIGN(16);
-	vec2_t		texCoords00[SHADER_MAX_VERTEXES] QALIGN(16);
-	color4ub_t	vertexColors[SHADER_MAX_VERTEXES] QALIGN(16);
+	glIndex_t	indexes[TESS_DRAW_INDEXES] QALIGN(16);
+	vec4_t		xyz[TESS_DRAW_VERTS*2] QALIGN(16); // 2x needed for shadows
+	vec4_t		normal[TESS_DRAW_VERTS] QALIGN(16);
+	vec2_t		texCoords[2][TESS_DRAW_VERTS] QALIGN(16);
+	vec2_t		texCoords00[TESS_DRAW_VERTS] QALIGN(16);
+	color4ub_t	vertexColors[TESS_DRAW_VERTS] QALIGN(16);
 #ifdef USE_LEGACY_DLIGHTS
-	int			vertexDlightBits[SHADER_MAX_VERTEXES] QALIGN(16);
-	byte		dlightClipBits[SHADER_MAX_VERTEXES] QALIGN(16);
-	glIndex_t	dlightIndexes[SHADER_MAX_INDEXES] QALIGN(16);
-	vec4_t		dlightColors[SHADER_MAX_VERTEXES] QALIGN(16);
+	int			vertexDlightBits[TESS_DRAW_VERTS] QALIGN(16);
+	byte		dlightClipBits[TESS_DRAW_VERTS] QALIGN(16);
+	glIndex_t	dlightIndexes[TESS_DRAW_INDEXES] QALIGN(16);
+	vec4_t		dlightColors[TESS_DRAW_VERTS] QALIGN(16);
 #endif
 	stageVars_t	svars QALIGN(16);
 
-	color4ub_t	constantColor255[SHADER_MAX_VERTEXES] QALIGN(16);
+	color4ub_t	constantColor255[TESS_DRAW_VERTS] QALIGN(16);
 #pragma pack(pop)
 
 	surfaceType_t	surfType;
@@ -2466,6 +2514,11 @@ typedef struct shaderCommands_s
 #ifdef USE_LEGACY_DLIGHTS
 	int			dlightBits;	// or together of all vertexDlightBits
 #endif
+#ifdef RENDERER_GLX
+	int iqmVertexes, iqmIndexes, iqmSections;
+	qboolean iqmOutfitBlocked;
+	const srfIQModel_t *iqmOrder[16];
+#endif
 	int			numIndexes;
 	int			numVertexes;
 
@@ -2476,6 +2529,9 @@ typedef struct shaderCommands_s
 	qboolean	csmCasterPass;
 	qboolean	csmShadowPass;
 	int			csmCascade;
+#ifdef RENDERER_GLX
+	qboolean	csmReceiverParamsSet;
+#endif
 	cullType_t	shadowCasterCullType;
 	cullType_t	cullType;
 #endif
@@ -2558,8 +2614,17 @@ int R_LightForPoint( vec3_t point, vec3_t ambientLight, vec3_t directedLight, ve
 #ifdef USE_PMLIGHT
 void ARB_SetupLightParams( const shaderStage_t *pStage );
 void ARB_LightingPass( void );
-void ARB_CSMShadowPass( void );
+void ARB_CSMShadowPass( int worldIndexes );
+#ifdef RENDERER_GLX
+void ARB_CSMInteriorPass( int worldIndexes );
+#endif
 qboolean ARB_DrawCSMCaster( void );
+qboolean ARB_CSMCasterAvailable( void );
+void ARB_DrawCSMCasterBatch( int worldIndexes );
+#ifdef RENDERER_GLX
+qboolean ARB_DrawIQMLightCaster( void );
+qboolean RB_IQMSkinBounds( const srfIQModel_t *surf, vec3_t mins, vec3_t maxs );
+#endif
 qboolean ARB_DlightShadowCasterVBOBegin( const vec3_t lightOrigin );
 void ARB_DlightShadowCasterVBOEnd( void );
 #ifdef RENDERER_GLX
@@ -2569,6 +2634,12 @@ void GLX_LightingProgramUnbind( void );
 #endif
 qboolean R_LightCullBounds( const dlight_t* dl, const vec3_t mins, const vec3_t maxs );
 qboolean R_DlightCullEntityBounds( const dlight_t *dl, const trRefEntity_t *ent, const vec3_t mins, const vec3_t maxs );
+#ifdef RENDERER_GLX
+extern int glxPointAtlasLimit;
+#define POINT_SHADOW_TEXTURE_LIMIT glxPointAtlasLimit
+#else
+#define POINT_SHADOW_TEXTURE_LIMIT glConfig.maxTextureSize
+#endif
 qboolean R_DlightShadowAtlasLayout( int maxLights, int requestedFaceSize, int maxTextureSize, dlightShadowAtlasLayout_t *layout );
 qboolean R_SpotShadowAtlasLayout( int maxLights, int requestedTileSize, int maxTextureSize, spotShadowAtlasLayout_t *layout );
 qboolean R_CSMShadowAtlasLayout( int cascadeCount, int requestedCascadeSize, int maxTextureSize, csmShadowAtlasLayout_t *layout );
@@ -2637,7 +2708,7 @@ void FBO_BindSpotShadowTexture( int texUnit );
 qboolean FBO_CSMShadowsAvailable( void );
 qboolean FBO_CSMShadowsReady( void );
 qboolean FBO_CSMShadowAtlasAvailable( void );
-qboolean FBO_BeginCSMShadowAtlas( void );
+qboolean FBO_BeginCSMShadowAtlas( qboolean preserve );
 qboolean FBO_CSMWorldAvailable( void );
 void FBO_CopyCSMWorldTile( int index, qboolean restore );
 void FBO_EndCSMShadowAtlas( void );
@@ -2648,6 +2719,9 @@ int FBO_CSMShadowCascadeSize( void );
 unsigned int FBO_CSMShadowAtlasGeneration( void );
 void FBO_BindCSMShadowTexture( int texUnit );
 void FBO_DrawWorldCelOutline( void );
+#ifdef RENDERER_GLX
+void FBO_DrawSSAO( void );
+#endif
 void FBO_DrawGlobalFog( void );
 void FBO_DrawUnderwater( void );
 #endif //  USE_FBO
@@ -2770,6 +2844,31 @@ void R_MDRAddAnimSurfaces( trRefEntity_t *ent, dlightShadowCasterContext_t *cast
 void RB_MDRSurfaceAnim( mdrSurface_t *surface );
 qboolean R_LoadIQM (model_t *mod, void *buffer, int filesize, const char *name );
 void R_AddIQMSurfaces( trRefEntity_t *ent, dlightShadowCasterContext_t *casterContext );
+#include "../renderercommon/tr_stencil.h"
+#ifdef RENDERER_GLX
+qboolean GLX_DrawIQM( int arrays, int count, const glIndex_t *indexes, int materialFlags, unsigned int lightMask );
+extern cvar_t *r_iqmWorkers;
+extern cvar_t *r_glxLightShadowFastPath;
+extern cvar_t *r_glxCsmReceiverFastPath;
+extern cvar_t *r_glxCsmWorldVbo;
+extern cvar_t *r_glxSunCoverage;
+extern cvar_t *r_glxSunPlan;
+extern cvar_t *r_glxSunInterior;
+extern cvar_t *r_glxIQMDrawBatch;
+extern cvar_t *r_glxBufferedArrays;
+extern cvar_t *r_glxLitBatch;
+extern cvar_t *r_glxIQMGroup;
+#ifdef USE_PMLIGHT
+qboolean RB_GLXSkipSunCaster( csmWriteBounds_t *bounds );
+qboolean RB_IQMOutfitLayers( void );
+qboolean RB_DeferIQMCaster( void );
+void RB_ExpandIQMSurface( const srfIQModel_t *surf, int firstVertex, int firstIndex );
+#endif
+void RB_ResetIQMPoses( void );
+#if defined(_WIN64) && defined(USE_PMLIGHT)
+void RB_PrepareIQMSkins( const drawSurf_t *surfs, int count );
+#endif
+#endif
 void RB_IQMSurfaceAnim( const surfaceType_t *surface );
 int R_IQMLerpTag( orientation_t *tag, iqmData_t *data,
                   int startFrame, int endFrame,
@@ -2997,6 +3096,21 @@ void RE_TakeVideoFrame( int width, int height,
 void RE_FinishBloom( void );
 void RE_DrawMenuBlur( float strength );
 void RE_ThrottleBackend( void );
+// Mode 2 exercises the final back-buffer write in an invisible GLX benchmark.
+// Never change minimization, throttling or focus handling in the client.
+static ID_INLINE qboolean R_PostProcessMinimized( void )
+{
+#ifdef RENDERER_GLX
+	if ( ri.CL_IsMinimized() ) {
+		return ( ri.Cvar_VariableIntegerValue( "com_headless" ) == 2 &&
+			ri.Cvar_VariableIntegerValue( "r_headlessBenchmark" ) == 2 ) ? qfalse : qtrue;
+	}
+	return qfalse;
+#else
+	return ri.CL_IsMinimized();
+#endif
+}
+
 qboolean RE_CanMinimize( void );
 const glconfig_t *RE_GetConfig( void );
 void RE_VertexLighting( qboolean allowed );
@@ -3025,10 +3139,14 @@ void R_BloomScreen( void );
 extern void RB_StageIteratorVBO( void );
 #if defined( USE_PMLIGHT ) && defined( RENDERER_GLX )
 extern qboolean RB_StageIteratorVBODlight( void );
+const litSurf_t *VBO_MergeLitRun( const shader_t *shader, const litSurf_t *first );
 #endif
 extern void R_BuildWorldVBO( msurface_t *surf, int surfCount );
 
 extern void VBO_PushData( int itemIndex, shaderCommands_t *input );
+#if defined( RENDERER_GLX ) && !defined( NDEBUG )
+void VBO_AssertClientArrays( const char *pass );
+#endif
 extern void VBO_UnBind( void );
 extern int VBO_Active( void );
 
@@ -3038,6 +3156,12 @@ extern void VBO_ClearQueue( void );
 extern void VBO_Flush( void );
 #ifdef USE_PMLIGHT
 extern qboolean VBO_DrawDepthCasterItem( const shader_t *shader, int itemIndex );
+#ifdef RENDERER_GLX
+extern qboolean VBO_QueuePointCaster( const shader_t *shader, int itemIndex, cullType_t cull );
+extern void VBO_FlushPointCasters( void );
+extern qboolean VBO_QueueCSMWorld( const shader_t *shader, int itemIndex, int *count, int *interiorCount, qboolean interior );
+extern void VBO_DrawCSMWorld( int count, qboolean caster, qboolean tail );
+#endif
 extern void VBO_FinishDepthCasterDraw( void );
 extern int VBO_WorldSurfaceItemIndex( const surfaceType_t *surface );
 #endif
@@ -3094,6 +3218,10 @@ typedef enum {
 
 	DLIGHT_SHADOW_CASTER_VERTEX,
 	CSM_CASTER_VERTEX,
+#ifdef RENDERER_GLX
+	IQM_LIGHT_CASTER_VERTEX,
+	CSM_INTERIOR_FRAGMENT,
+#endif
 #endif
 	SPRITE_FRAGMENT,
 	DEPTH_FADE_FRAGMENT,

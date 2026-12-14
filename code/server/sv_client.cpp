@@ -3566,12 +3566,64 @@ void SV_ClearPendingAdminCommands( void ) {
 }
 
 
+static void SV_SanitizePakStatusToken( const char *in, char *out, std::size_t outSize ) {
+	if ( !in || outSize == 0 ) {
+		if ( outSize > 0 ) {
+			out[0] = '\0';
+		}
+		return;
+	}
+	std::size_t i = 0;
+	for ( ; in[i] != '\0' && i + 1 < outSize; ++i ) {
+		const unsigned char c = static_cast<unsigned char>( in[i] );
+		out[i] = ( c >= 0x20 && c < 0x7f && c != '"' && c != '\\' ) ? static_cast<char>( c ) : '_';
+	}
+	out[i] = '\0';
+}
+
+static void SV_PakStatus_f( client_t *cl ) {
+	if ( !cl ) {
+		return;
+	}
+	if ( cl->lastPakStatusServerId != sv.serverId ) {
+		cl->lastPakStatusServerId = sv.serverId;
+		cl->pakStatusReportsInMap = 0;
+	}
+	if ( cl->pakStatusReportsInMap >= 8 ) {
+		return;
+	}
+	++cl->pakStatusReportsInMap;
+
+	std::array<char, 32> status{};
+	std::array<char, 96> pakName{};
+	std::array<char, 24> srvCrc{};
+	std::array<char, 24> otherCrc{};
+	SV_SanitizePakStatusToken( Cmd_Argv( 1 ), status.data(), status.size() );
+	SV_SanitizePakStatusToken( Cmd_Argv( 2 ), pakName.data(), pakName.size() );
+	SV_SanitizePakStatusToken( Cmd_Argv( 3 ), srvCrc.data(), srvCrc.size() );
+	SV_SanitizePakStatusToken( Cmd_Argv( 4 ), otherCrc.data(), otherCrc.size() );
+
+	if ( !status[0] || !pakName[0] ) {
+		return;
+	}
+
+	if ( !Q_stricmp( status.data(), "server_outdated" ) ) {
+		Com_Printf( S_COLOR_YELLOW
+			"[PakSync] Client %s" S_COLOR_YELLOW " reports server pak '%s' is OUTDATED (server=%s, mirror/client=%s)\n",
+			cl->name, pakName.data(), srvCrc.data(), otherCrc.data() );
+		Cvar_Set( "sv_pakSyncStatus", "server_outdated_reported" );
+	} else {
+		Com_DPrintf( "[PakSync] Client %s status=%s pak=%s (%s vs %s)\n",
+			cl->name, status.data(), pakName.data(), srvCrc.data(), otherCrc.data() );
+	}
+}
+
 struct ucmd_t {
 	const char *name;
 	void (*func)( client_t *cl );
 };
 
-static constexpr std::array<ucmd_t, 10> ucmds = {{
+static constexpr std::array<ucmd_t, 11> ucmds = {{
 	{"userinfo", SV_UpdateUserinfo_f},
 	{"disconnect", SV_Disconnect_f},
 	{"cp", SV_VerifyPaks_f},
@@ -3581,6 +3633,7 @@ static constexpr std::array<ucmd_t, 10> ucmds = {{
 	{"stopdl", SV_StopDownload_f},
 	{"donedl", SV_DoneDownload_f},
 	{"locations", SV_PrintLocations_f},
+	{"pakstatus", SV_PakStatus_f},
 	{"rcon", SV_AdminRcon_f},		// retail 0x56bf68: admin-only, see SV_AdminRcon_f
 }};
 

@@ -248,8 +248,18 @@ static qboolean R_AddDlightShadowWorldCaster( msurface_t *surf,
 	return qtrue;
 }
 
+#include "tr_point_shadow_pvs.h"
+
+typedef struct {
+	const byte *row;
+	int clusters;
+	qboolean profile;
+	int leaves, skippedLeaves;
+	int references, skippedReferences;
+} pointCasterVisibility_t;
+
 static qboolean R_CollectDlightShadowWorldCasters_r( const mnode_t *node,
-	const dlight_t *shadowLight, int dlightIndex )
+	const dlight_t *shadowLight, int dlightIndex, pointCasterVisibility_t *visibility )
 {
 	float distance;
 
@@ -266,7 +276,7 @@ static qboolean R_CollectDlightShadowWorldCasters_r( const mnode_t *node,
 		}
 
 		if ( !R_CollectDlightShadowWorldCasters_r( node->children[0],
-			shadowLight, dlightIndex ) ) {
+			shadowLight, dlightIndex, visibility ) ) {
 			return qfalse;
 		}
 		node = node->children[1];
@@ -275,6 +285,20 @@ static qboolean R_CollectDlightShadowWorldCasters_r( const mnode_t *node,
 	if ( node ) {
 		msurface_t **mark = node->firstmarksurface;
 		int count = node->nummarksurfaces;
+
+		// A surface may span multiple leaves. Never set its deduplication
+		// bit for a skipped reference, a visible leaf may still need it.
+		if ( visibility->profile ) {
+			visibility->leaves++;
+			visibility->references += count;
+		}
+		if ( R_PointShadowLeafHidden( visibility->row, visibility->clusters, node->cluster ) ) {
+			if ( visibility->profile ) {
+				visibility->skippedLeaves++;
+				visibility->skippedReferences += count;
+			}
+			return qtrue;
+		}
 
 		while ( count-- > 0 ) {
 			if ( !R_AddDlightShadowWorldCaster( *mark, shadowLight,
@@ -422,6 +446,20 @@ static qboolean R_CollectDlightShadowEntityCasters(
 	return success;
 }
 
+// A point-light receiver is inside the visible radius. Keep the projection
+// and depth mapping fixed, but avoid collecting the unused outer shell of
+// the cube. Use one stable inner band for e.g. 300..331 within a 512 cube.
+// Allow two texels per UV axis (inset, filter and rounding), plus 0.75
+// times the maximum normal bias (8) and a world-space rounding margin.
+static ID_INLINE float R_PointCasterReach( float radius, float farPlane, int faceSize )
+{
+	const float inner = farPlane * ( 2.0f / 3.0f );
+	if ( farPlane <= 64.0f || faceSize < 64 || !( radius > 0.0f && radius <= inner ) ) {
+		return farPlane;
+	}
+	return MIN( farPlane, inner + inner * ( 6.0f / faceSize ) + 7.0f );
+}
+
 void R_AddPlannedDlightShadowCasters( void )
 {
 	shadowManager_t *manager = &tr.shadowManager;
@@ -467,15 +505,44 @@ void R_AddPlannedDlightShadowCasters( void )
 		planStartLitSurfCount = tr.refdef.numLitSurfs;
 		shadowLight = *dl;
 		shadowLight.radius = plan->projectionFar;
+		if ( !r_nocull->integer && !( r_shadowCorrectness && r_shadowCorrectness->integer ) ) {
+			shadowLight.radius = R_PointCasterReach( dl->radius,
+				plan->projectionFar, plan->atlasFaceSize );
+		}
 		VectorCopy( shadowLight.origin, shadowLight.transformed );
 		tr.light = dl;
 		context.targetLight = dl;
 		context.cullLight = shadowLight;
 		context.overflow = qfalse;
 
-		collected = !collectWorld ||
-			R_CollectDlightShadowWorldCasters_r( tr.world->nodes,
-				&shadowLight, plan->dlightIndex );
+		collected = qtrue;
+		if ( collectWorld ) {
+			pointCasterVisibility_t visibility = { 0 };
+			int64_t start = 0;
+#ifdef USE_POINT_SHADOW_PVS
+			visibility.profile = r_dlightShadowDebug && r_dlightShadowDebug->integer;
+			if ( visibility.profile && ri.Microseconds ) {
+				start = ri.Microseconds();
+			}
+			if ( r_dlightShadowPVS && r_dlightShadowPVS->integer && !dl->linear &&
+				!tr.world->distanceLimitedVis &&
+				!r_nocull->integer && !r_novis->integer &&
+				!( r_shadowCorrectness && r_shadowCorrectness->integer ) ) {
+				visibility.clusters = tr.world->numClusters;
+				visibility.row = R_PointShadowPVSRow( tr.world->nodes, dl->origin,
+					tr.world->vis, visibility.clusters, tr.world->clusterBytes );
+			}
+#endif
+			collected = R_CollectDlightShadowWorldCasters_r( tr.world->nodes,
+				&shadowLight, plan->dlightIndex, &visibility );
+			if ( visibility.profile ) {
+				const int elapsed = start ? (int)( ri.Microseconds() - start ) : 0;
+				ri.Printf( PRINT_ALL, "point-casters light %d pvs %d leaves %d skip %d refs %d skip %d world %d us %d ok %d\n",
+					plan->dlightIndex, visibility.row != NULL, visibility.leaves,
+					visibility.skippedLeaves, visibility.references, visibility.skippedReferences,
+					tr.refdef.numLitSurfs - planStartLitSurfCount, elapsed, collected );
+			}
+		}
 		if ( collected ) {
 			collected = R_CollectDlightShadowEntityCasters( &context );
 		}

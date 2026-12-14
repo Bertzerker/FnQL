@@ -71,6 +71,10 @@ qboolean Com_DemoProtocolSupported( int protocol ) {
 
 #define DEF_COMZONEMEGS		64
 
+// Hunk and zone sizes remain signed byte counts across the engine ABI.
+// A whole MiB step below 2 GiB also leaves room for headers and alignment.
+#define MAX_COMMEMMEGS		2047
+
 static jmp_buf abortframe;	// an ERR_DROP occurred, exit the entire frame
 
 int		CPU_Flags = 0;
@@ -1204,7 +1208,14 @@ static freeblock_t *NewBlock( memzone_t *zone, int size )
 	prev = zone->blocklist.prev;
 	next = prev->next;
 
-	size = PAD( size, 1<<21 ); // round up to 2M blocks
+	// Round up before narrowing. The zone's aggregate size also includes
+	// the separator and every previously allocated segment.
+	const unsigned int rounded = PAD( (unsigned int)size, 1u << 21 );
+	if ( (uint64_t)zone->size + rounded + sizeof( *sep ) > INT_MAX ) {
+		Com_Error( ERR_FATAL, "Z_Malloc: zone size limit exceeded allocating %i bytes", size );
+		return NULL;
+	}
+	size = (int)rounded;
 	// allocate separator block before new free block
 	alloc_size = size + sizeof( *sep );
 
@@ -1536,6 +1547,12 @@ void *Z_TagMalloc( int size, memtag_t tag ) {
 
 	if ( tag == TAG_FREE ) {
 		Com_Error( ERR_FATAL, "Z_TagMalloc: tried to use with TAG_FREE" );
+	}
+
+	// Leave space for the block header, optional trash marker and alignment.
+	if ( size < 0 || (size_t)size > INT_MAX - sizeof( *base ) - 4 - (sizeof( intptr_t ) - 1) ) {
+		Com_Error( ERR_FATAL, "Z_TagMalloc: bad size %i", size );
+		return NULL;
 	}
 
 	if ( tag == TAG_SMALL ) {
@@ -2096,7 +2113,7 @@ unsigned int Com_TouchMemory( void ) {
 	}
 
 	i = ( s_hunkTotal - hunk_high.permanent ) >> 2;
-	j = hunk_high.permanent >> 2;
+	j = s_hunkTotal >> 2;
 	for (  ; i < j ; i+=64 ) {			// only need to touch each page
 		sum += ((unsigned int *)s_hunkData)[i];
 	}
@@ -2155,7 +2172,7 @@ static void Com_InitZoneMemory( void ) {
 
 	// allocate the random block zone
 	cv = Cvar_Get( "com_zoneMegs", XSTRING( DEF_COMZONEMEGS ), CVAR_LATCH | CVAR_ARCHIVE );
-	Cvar_CheckRange( cv, "1", NULL, CV_INTEGER );
+	Cvar_CheckRange( cv, "1", XSTRING( MAX_COMMEMMEGS ), CV_INTEGER );
 	Cvar_SetDescription( cv, "Initial amount of memory (RAM) allocated for the main block zone (in MB)." );
 
 #ifndef USE_MULTI_SEGMENT
@@ -2280,7 +2297,7 @@ static void Com_InitHunkMemory( void ) {
 	}
 #endif
 	cv = Cvar_Get( "com_hunkMegs", defaultMegs, CVAR_LATCH | CVAR_ARCHIVE );
-	Cvar_CheckRange( cv, XSTRING( MIN_COMHUNKMEGS ), NULL, CV_INTEGER );
+	Cvar_CheckRange( cv, XSTRING( MIN_COMHUNKMEGS ), XSTRING( MAX_COMMEMMEGS ), CV_INTEGER );
 	Cvar_SetDescription( cv, "The size of the hunk memory segment." );
 
 	s_hunkTotal = cv->integer * 1024 * 1024;
@@ -2468,7 +2485,7 @@ void *Hunk_Alloc( int size, ha_pref preference ) {
 	// round to cacheline
 	size = PAD( size, 64 );
 
-	if ( hunk_low.temp + hunk_high.temp + size > s_hunkTotal ) {
+	if ( size > s_hunkTotal - hunk_low.temp - hunk_high.temp ) {
 #ifdef HUNK_DEBUG
 		Hunk_Log();
 		Hunk_SmallLog();
@@ -2541,7 +2558,7 @@ void *Hunk_AllocateTempMemory( int size ) {
 
 	size = PAD(size, sizeof(intptr_t)) + sizeof( hunkHeader_t );
 
-	if ( hunk_temp->temp + hunk_permanent->permanent + size > s_hunkTotal ) {
+	if ( size > s_hunkTotal - hunk_temp->temp - hunk_permanent->permanent ) {
 		Com_Error( ERR_DROP, "Hunk_AllocateTempMemory: failed on %i", size );
 	}
 

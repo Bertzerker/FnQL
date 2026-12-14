@@ -3848,6 +3848,74 @@ qhandle_t RE_RegisterShaderFromImage(const char *name, int lightmapIndex, image_
 }
 
 
+qboolean R_GetVectorShaderInfo( const shader_t *sh, image_t **outImage, uint64_t *outKey ) {
+	const shaderStage_t *st;
+	image_t *img;
+	uint64_t h = 14695981039346656037ULL;
+	uint32_t vals[5];
+	int i;
+
+	if ( !sh || sh->defaultShader || sh->numUnfoggedPasses != 1 ||
+		!sh->stages[0] || !sh->stages[0]->active ) {
+		return qfalse;
+	}
+	st = sh->stages[0];
+	if ( st->bundle[0].numImageAnimations > 1 || st->bundle[0].numTexMods > 0 ||
+		st->bundle[0].isVideoMap || st->bundle[0].lightmap != LIGHTMAP_INDEX_NONE ) {
+		return qfalse;
+	}
+	img = st->bundle[0].image[0];
+	if ( !img || img->vectorAssetId < 0 ) {
+		return qfalse;
+	}
+
+	vals[0] = (uint32_t)st->stateBits;
+	vals[1] = (uint32_t)st->rgbGen;
+	vals[2] = (uint32_t)st->alphaGen;
+	vals[3] = (uint32_t)st->constantColor.rgba[0] |
+		( (uint32_t)st->constantColor.rgba[1] << 8 ) |
+		( (uint32_t)st->constantColor.rgba[2] << 16 ) |
+		( (uint32_t)st->constantColor.rgba[3] << 24 );
+	memcpy( &vals[4], &sh->sort, sizeof( vals[4] ) );
+	for ( i = 0; i < 5; ++i ) {
+		h ^= vals[i];
+		h *= 1099511628211ULL;
+	}
+
+	if ( outImage ) *outImage = img;
+	if ( outKey ) *outKey = h;
+	return qtrue;
+}
+
+
+shader_t *R_CreateVectorAtlasShader( const char *name, const shader_t *templateShader, image_t *atlasImage, qboolean is3D ) {
+	const shaderStage_t *src;
+
+	if ( !name || !name[0] || !templateShader || !templateShader->stages[0] || !atlasImage ) {
+		return NULL;
+	}
+
+	src = templateShader->stages[0];
+	InitShader( name, is3D ? LIGHTMAP_NONE : LIGHTMAP_2D );
+	shader.noPicMip = qtrue;
+	shader.sort = templateShader->sort;
+	if ( is3D ) {
+		shader.cullType = templateShader->cullType;
+		shader.polygonOffset = templateShader->polygonOffset;
+	}
+	stages[0].bundle[0].image[0] = atlasImage;
+	stages[0].bundle[0].tcGen = TCGEN_TEXTURE;
+	stages[0].active = qtrue;
+	stages[0].stateBits = is3D
+		? src->stateBits
+		: ( ( src->stateBits | GLS_DEPTHTEST_DISABLE ) & ~GLS_DEPTHMASK_TRUE );
+	stages[0].rgbGen = src->rgbGen;
+	stages[0].alphaGen = src->alphaGen;
+	stages[0].constantColor = src->constantColor;
+	return FinishShader();
+}
+
+
 /*
 ====================
 RE_RegisterShaderLightMap

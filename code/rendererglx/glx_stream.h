@@ -155,6 +155,9 @@ void GLX_Stream_OnOpenGLReady( StreamState *state, const Capabilities &caps );
 void GLX_Stream_UpdateCvars( StreamState *state, const Capabilities &caps );
 void GLX_Stream_Shutdown( StreamState *state );
 void GLX_Stream_FrameComplete( StreamState *state );
+qboolean GLX_Stream_BeginAsyncFrame( StreamState *state, qboolean allow );
+qboolean GLX_Stream_IQMRanges( StreamState *state, glxIQMRanges_t *ranges );
+void GLX_Stream_PrintIQMStats();
 qboolean GLX_Stream_Reserve( StreamState *state, size_t bytes, size_t alignment, StreamReservation *reservation );
 qboolean GLX_Stream_Upload( StreamState *state, StreamReservation *reservation, const void *data, size_t bytes );
 qboolean GLX_Stream_UploadAt( StreamState *state, StreamReservation *reservation, size_t relativeOffset,

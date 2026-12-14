@@ -35,11 +35,14 @@ extern "C" {
 #include "../qcommon/protocol_contract.hpp"
 #include "../qcommon/netchan_safety.hpp"
 #include "../qcommon/steam_identity.hpp"
+#include "../qcommon/dl_sources.hpp"
 #include "../platform/fnql_steam.h"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <sstream>
+#include <string>
 #include <vector>
 #include <cstdlib>
 #include <cstring>
@@ -221,6 +224,10 @@ static cvar_t *cl_steamNameLock;
 cvar_t	*cl_allowDownload;
 #ifdef USE_CURL
 cvar_t	*cl_mapAutoDownload;
+cvar_t	*cl_dlMirrors;
+cvar_t	*cl_dlManifest;
+cvar_t	*cl_dlReplaceOutdated;
+cvar_t	*cl_autoUpdateCheck;
 #endif
 cvar_t	*cl_conXOffset;
 cvar_t	*cl_conColor;
@@ -3089,6 +3096,155 @@ static void CL_BeginDownload( const char *localName, const char *remoteName ) {
 	CL_AddReliableCommand( va("download %s", remoteName), qfalse );
 }
 
+void CL_BeginUdpDownload( const char *localName, const char *remoteName ) {
+	CL_BeginDownload( localName, remoteName );
+}
+
+static int CL_LookupExpectedServerPakChecksum( const char *remoteName ) {
+	constexpr int kMaxPaks = 256;
+	std::array<char, BIG_INFO_STRING> namesBuf{};
+	std::array<int, kMaxPaks> checksums{};
+	const int count = FS_GetServerReferencedPaks(
+		namesBuf.data(), static_cast<int>( namesBuf.size() ),
+		checksums.data(), kMaxPaks );
+	const std::string target = fnql::dl::NormalizePakName( remoteName ? remoteName : "" );
+	std::istringstream iss( namesBuf.data() );
+	std::string name;
+	int idx = 0;
+	while ( iss >> name && idx < count ) {
+		if ( Q_stricmp( fnql::dl::NormalizePakName( name ).c_str(), target.c_str() ) == 0 ) {
+			return checksums[idx];
+		}
+		++idx;
+	}
+	return 0;
+}
+
+static void CL_BuildCombinedClientMirrorString( std::string &mirrorsOut, std::string &manifestOut ) {
+	mirrorsOut.clear();
+	auto appendMirror = [&]( const char *val ) {
+		if ( !val || !*val ) {
+			return;
+		}
+		if ( !mirrorsOut.empty() ) {
+			mirrorsOut.push_back( ' ' );
+		}
+		mirrorsOut += val;
+	};
+	if ( !( clc.sv_allowDownload & DLF_NO_REDIRECT ) ) {
+		appendMirror( clc.sv_dlMirrors );
+		appendMirror( clc.sv_dlURL );
+	}
+#ifdef USE_CURL
+	if ( cl_dlMirrors ) {
+		appendMirror( cl_dlMirrors->string );
+	}
+#endif
+	if ( cl_dlURL ) {
+		appendMirror( cl_dlURL->string );
+	}
+
+	manifestOut.clear();
+#ifdef USE_CURL
+	if ( cl_dlManifest && cl_dlManifest->string[0] ) {
+		manifestOut = cl_dlManifest->string;
+	} else
+#endif
+	if ( !( clc.sv_allowDownload & DLF_NO_REDIRECT ) && clc.sv_dlManifest[0] ) {
+		manifestOut = clc.sv_dlManifest;
+	}
+}
+
+static void CL_ReportLocalVsServerPakSync( void ) {
+	if ( clc.demoplaying || com_sv_running->integer ) {
+		return;
+	}
+
+	constexpr int kMaxPaks = 256;
+	std::array<char, BIG_INFO_STRING> srvNames{};
+	std::array<int, kMaxPaks> srvChecksums{};
+	const int srvCount = FS_GetServerReferencedPaks(
+		srvNames.data(), static_cast<int>( srvNames.size() ),
+		srvChecksums.data(), kMaxPaks );
+	if ( srvCount <= 0 ) {
+		return;
+	}
+
+	std::vector<unsigned int> srvTimes;
+	if ( clc.sv_referencedPakTimes[0] ) {
+		std::istringstream tsStream( clc.sv_referencedPakTimes );
+		std::string tok;
+		while ( tsStream >> tok ) {
+			srvTimes.push_back( static_cast<unsigned int>( std::strtoul( tok.c_str(), nullptr, 16 ) ) );
+		}
+	}
+
+	std::vector<fnql::dl::PakVersionSnapshot> serverPaks;
+	std::vector<fnql::dl::PakVersionSnapshot> clientPaks;
+	std::istringstream iss( srvNames.data() );
+	std::string name;
+	int idx = 0;
+	while ( iss >> name && idx < srvCount ) {
+		const std::string norm = fnql::dl::NormalizePakName( name );
+		fnql::dl::PakVersionSnapshot srv;
+		srv.name = norm;
+		srv.checksum = srvChecksums[idx];
+		srv.dosDate = ( static_cast<std::size_t>( idx ) < srvTimes.size() ) ? srvTimes[idx] : 0u;
+		srv.present = true;
+		serverPaks.push_back( srv );
+
+		int cliCrc = 0;
+		unsigned int cliTime = 0;
+		if ( FS_FindLoadedPakByName( norm.c_str(), &cliCrc, &cliTime ) ) {
+			fnql::dl::PakVersionSnapshot cli;
+			cli.name = norm;
+			cli.checksum = cliCrc;
+			cli.dosDate = cliTime;
+			cli.present = true;
+			clientPaks.push_back( cli );
+		}
+		++idx;
+	}
+
+	const std::vector<fnql::dl::PakSyncFinding> findings =
+		fnql::dl::EvaluatePakSync( clientPaks, serverPaks, nullptr );
+	for ( const fnql::dl::PakSyncFinding &f : findings ) {
+		if ( f.verdict == fnql::dl::PakSyncVerdict::ServerOutdated ) {
+			Com_Printf( S_COLOR_YELLOW
+				"[PakSync] WARNING: Server pak '%s' (0x%08x, built %s) is OLDER than your local pak (0x%08x, built %s).\n",
+				f.name.c_str(),
+				static_cast<unsigned int>( f.serverChecksum ),
+				fnql::dl::FormatDosDate( f.serverDosDate ).c_str(),
+				static_cast<unsigned int>( f.clientChecksum ),
+				fnql::dl::FormatDosDate( f.clientDosDate ).c_str() );
+			if ( cls.state >= CA_CONNECTED && clc.netchan.remoteAddress.type != NA_LOOPBACK ) {
+				CL_AddReliableCommand( va( "pakstatus server_outdated %s 0x%08x 0x%08x",
+					f.name.c_str(),
+					static_cast<unsigned int>( f.serverChecksum ),
+					static_cast<unsigned int>( f.clientChecksum ) ), qfalse );
+			}
+		} else if ( f.verdict == fnql::dl::PakSyncVerdict::ClientOutdated ) {
+			Com_Printf( S_COLOR_YELLOW
+				"[PakSync] Local pak '%s' (0x%08x, built %s) is OUTDATED vs server (0x%08x, built %s).\n",
+				f.name.c_str(),
+				static_cast<unsigned int>( f.clientChecksum ),
+				fnql::dl::FormatDosDate( f.clientDosDate ).c_str(),
+				static_cast<unsigned int>( f.serverChecksum ),
+				fnql::dl::FormatDosDate( f.serverDosDate ).c_str() );
+		}
+	}
+
+#ifdef USE_CURL
+	if ( cl_autoUpdateCheck && cl_autoUpdateCheck->integer ) {
+		std::string mirrors, manifest;
+		CL_BuildCombinedClientMirrorString( mirrors, manifest );
+		if ( !mirrors.empty() || !manifest.empty() ) {
+			CL_cURL_StartBackgroundSyncCheck( qfalse, qfalse );
+		}
+	}
+#endif
+}
+
 
 /*
 =================
@@ -3140,13 +3296,16 @@ void CL_NextDownload( void )
 
 #ifdef USE_CURL
 		if(!(cl_allowDownload->integer & DLF_NO_REDIRECT)) {
-			if(clc.sv_allowDownload & DLF_NO_REDIRECT) {
+			std::string combinedMirrors, manifestUrl;
+			CL_BuildCombinedClientMirrorString( combinedMirrors, manifestUrl );
+
+			if( ( clc.sv_allowDownload & DLF_NO_REDIRECT ) && combinedMirrors.empty() && manifestUrl.empty() ) {
 				Com_Printf("WARNING: server does not "
 					"allow download redirection "
 					"(sv_allowDownload is %d)\n",
 					clc.sv_allowDownload);
 			}
-			else if(!*clc.sv_dlURL) {
+			else if( combinedMirrors.empty() && manifestUrl.empty() ) {
 				Com_Printf("WARNING: server allows "
 					"download redirection, but does not "
 					"have sv_dlURL set\n");
@@ -3156,8 +3315,9 @@ void CL_NextDownload( void )
 					"cURL library\n");
 			}
 			else {
-				CL_cURL_BeginDownload(localName, va("%s/%s",
-					clc.sv_dlURL, remoteName));
+				const int expectedChecksum = CL_LookupExpectedServerPakChecksum( remoteName );
+				CL_cURL_BeginMirrorDownload( localName, remoteName,
+					combinedMirrors.c_str(), manifestUrl.c_str(), expectedChecksum );
 				useCURL = true;
 			}
 		}
@@ -3273,6 +3433,7 @@ static void CL_InitLegacyDownloads( void ) {
 	}
 #endif // USE_CURL
 
+	CL_ReportLocalVsServerPakSync();
 	CL_DownloadsComplete();
 }
 
@@ -4299,6 +4460,7 @@ void CL_Frame( int msec, int realMsec ) {
 	if ( download.cURL ) {
 		Com_DL_Perform( &download );
 	}
+	CL_PollPakSyncCheck();
 #endif
 
 	if ( !com_cl_running->integer ) {
@@ -5612,6 +5774,14 @@ void CL_Init( void ) {
 #ifdef USE_CURL
 	cl_mapAutoDownload = Cvar_Get( "cl_mapAutoDownload", "0", CVAR_ARCHIVE_ND );
 	Cvar_SetDescription( cl_mapAutoDownload, "Automatic map download for play and demo playback (via automatic \\dlmap call)." );
+	cl_dlMirrors = Cvar_Get( "cl_dlMirrors", "", CVAR_ARCHIVE_ND );
+	Cvar_SetDescription( cl_dlMirrors, "Space/comma-separated fallback public mirrors (HTTPS, Google Drive links/folders, or GitHub repos) for pak downloads." );
+	cl_dlManifest = Cvar_Get( "cl_dlManifest", "", CVAR_ARCHIVE_ND );
+	Cvar_SetDescription( cl_dlManifest, "Optional URL to fnql-manifest.json for version/checksum verification and mirror discovery." );
+	cl_dlReplaceOutdated = Cvar_Get( "cl_dlReplaceOutdated", "1", CVAR_ARCHIVE_ND );
+	Cvar_SetDescription( cl_dlReplaceOutdated, "Replace outdated local pk3 copies in fs_homepath on FS_Restart instead of keeping conflicting older filenames." );
+	cl_autoUpdateCheck = Cvar_Get( "cl_autoUpdateCheck", "1", CVAR_ARCHIVE_ND );
+	Cvar_SetDescription( cl_autoUpdateCheck, "Check client and server pak versions against advertised mirrors/manifests when connecting." );
 #ifdef USE_CURL_DLOPEN
 	cl_cURLLib = Cvar_Get( "cl_cURLLib", DEFAULT_CURL_LIB, 0 );
 	Cvar_SetDescription( cl_cURLLib, "Filename of cURL library to load." );
@@ -5774,6 +5944,8 @@ void CL_Init( void ) {
 	Cmd_AddCommand( "download", CL_Download_f );
 	Cmd_AddCommand( "dlmap", CL_Download_f );
 	Cmd_SetCommandCompletionFunc( "dlmap", CL_CompleteDownloadMap );
+	Cmd_AddCommand( "cl_checkpaks", CL_CheckPakSync_f );
+	Cmd_AddCommand( "cl_syncpaks", CL_SyncPaks_f );
 #endif
 	Cmd_AddCommand( "modelist", CL_ModeList_f );
 	QLWebHost_RegisterCommands();
@@ -5869,6 +6041,8 @@ void CL_Shutdown( const char *finalmsg, qboolean quit ) {
 
 	Cmd_RemoveCommand( "download" );
 	Cmd_RemoveCommand( "dlmap" );
+	Cmd_RemoveCommand( "cl_checkpaks" );
+	Cmd_RemoveCommand( "cl_syncpaks" );
 #endif
 
 	CL_ClearInput();
@@ -6785,10 +6959,12 @@ qboolean CL_Download( const char *cmd, const char *pakname, qboolean autoDownloa
 	std::array<char, MAX_OSPATH> url;
 	std::array<char, MAX_CVAR_VALUE_STRING> name;
 	const char *s;
+	std::string mirrorSources, unusedManifest;
 
-	if ( cl_dlURL->string[0] == '\0' )
+	CL_BuildCombinedClientMirrorString( mirrorSources, unusedManifest );
+	if ( mirrorSources.empty() )
 	{
-		Com_Printf( S_COLOR_YELLOW "cl_dlURL cvar is not set\n" );
+		Com_Printf( S_COLOR_YELLOW "cl_dlURL / cl_dlMirrors cvar is not set\n" );
 		return qfalse;
 	}
 
@@ -6823,7 +6999,24 @@ qboolean CL_Download( const char *cmd, const char *pakname, qboolean autoDownloa
 		}
 	}
 
-	return Com_DL_Begin( &download, pakname, cl_dlURL->string, autoDownload );
+	return Com_DL_Begin( &download, pakname, mirrorSources.c_str(), autoDownload );
+}
+
+void CL_CheckPakSync_f( void )
+{
+	CL_cURL_ResetMirrorCache();
+	CL_cURL_StartBackgroundSyncCheck( qfalse, qtrue );
+}
+
+void CL_SyncPaks_f( void )
+{
+	CL_cURL_ResetMirrorCache();
+	CL_cURL_StartBackgroundSyncCheck( qtrue, qtrue );
+}
+
+void CL_PollPakSyncCheck( void )
+{
+	CL_cURL_PollBackgroundSyncCheck();
 }
 
 

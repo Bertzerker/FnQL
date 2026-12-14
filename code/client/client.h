@@ -219,6 +219,9 @@ struct clientConnection_t {
 	char		downloadTempName[MAX_OSPATH + 4]; // downloadName + ".tmp"
 	int			sv_allowDownload;
 	char		sv_dlURL[MAX_CVAR_VALUE_STRING];
+	char		sv_dlMirrors[BIG_INFO_STRING];
+	char		sv_dlManifest[2048];
+	char		sv_referencedPakTimes[BIG_INFO_STRING];
 	int			downloadNumber;
 	int			downloadBlock;	// block we are waiting for
 	int			downloadCount;	// how many bytes we got
@@ -230,7 +233,7 @@ struct clientConnection_t {
 	qboolean	cURLEnabled;
 	qboolean	cURLUsed;
 	qboolean	cURLDisconnected;
-	char		downloadURL[MAX_OSPATH];
+	char		downloadURL[2048];
 	CURL		*downloadCURL;
 	CURLM		*downloadCURLM;
 #endif /* USE_CLIENT_CURL */
@@ -445,6 +448,10 @@ extern	cvar_t	*cl_allowDownload;
 #ifdef USE_CLIENT_CURL
 extern	cvar_t	*cl_mapAutoDownload;
 extern	cvar_t	*cl_dlDirectory;
+extern	cvar_t	*cl_dlMirrors;
+extern	cvar_t	*cl_dlManifest;
+extern	cvar_t	*cl_dlReplaceOutdated;
+extern	cvar_t	*cl_autoUpdateCheck;
 #endif
 extern	cvar_t	*cl_conXOffset;
 extern	cvar_t	*cl_conColor;
@@ -509,6 +516,10 @@ void CL_StopRecord_f( void );
 
 void CL_InitDownloads( void );
 void CL_NextDownload( void );
+void CL_BeginUdpDownload( const char *localName, const char *remoteName );
+void CL_CheckPakSync_f( void );
+void CL_SyncPaks_f( void );
+void CL_PollPakSyncCheck( void );
 qboolean CL_GetWorkshopDownloadInfo( unsigned int itemIdLow, unsigned int itemIdHigh, unsigned long long *outDownloaded, unsigned long long *outTotal );
 int CL_ParseRequiredWorkshopItems( const char *text, unsigned long long *items, int capacity );
 void CL_Workshop_Init( void );

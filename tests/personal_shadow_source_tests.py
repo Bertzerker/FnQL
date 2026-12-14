@@ -51,7 +51,14 @@ class PersonalShadowSourceTests(unittest.TestCase):
                         r"R_AddLitSurf(?:Flags)?\(\s*\(void \*\)surface,\s*"
                         r"shader,\s*fogNum",
                     )
-                    self.assertNotIn("LSF_SHADOW_CASTER_ONLY", source)
+                    # Check model submission independently of the Vulkan
+                    # backend's read-only traversal of already queued casters.
+                    if path == "code/renderervk/tr_model_iqm.c":
+                        submission = source.split("void R_AddIQMSurfaces(", 1)[1].split("\n}", 1)[0]
+                        self.assertIn("DSF_SHADOW_CASTER_ONLY", submission)
+                        self.assertNotIn("LSF_SHADOW_CASTER_ONLY", submission)
+                    else:
+                        self.assertNotIn("LSF_SHADOW_CASTER_ONLY", source)
                     self.assertIn("numDlights = 0;", source)
                     self.assertRegex(
                         source,

@@ -264,6 +264,7 @@ qcommon_src = [
   'code/qcommon/cmd.c',
   'code/qcommon/common.c',
   'code/qcommon/cvar.c',
+  'code/qcommon/dl_sources.cpp',
   'code/qcommon/files.c',
   'code/qcommon/history.c',
   'code/qcommon/huffman_static.c',
@@ -313,6 +314,7 @@ server_src = [
   'code/server/sv_lockstep.cpp',
   'code/server/sv_main.cpp',
   'code/server/sv_net_chan.cpp',
+  'code/server/sv_paksync.cpp',
   'code/server/sv_platform.cpp',
 	'code/server/sv_factory.cpp',
   'code/server/sv_snapshot.cpp',
@@ -389,6 +391,9 @@ renderer_common_src = [
   'code/renderercommon/tr_image_tga.c',
   'code/renderercommon/tr_image_wal.c',
   'code/renderercommon/tr_noise.c',
+  'code/renderercommon/tr_svg.c',
+  'code/renderercommon/tr_vector.c',
+  'code/renderercommon/tr_vector_font.c',
 ]
 
 renderer_gl_src = [
@@ -602,7 +607,7 @@ curl_header_dep = dependency('', required: false)
 curl_c_args = []
 curl_source = 'disabled'
 
-if build_client and not curl_opt.disabled()
+if (build_client or build_server) and not curl_opt.disabled()
   curl_dep = dependency('libcurl',
     required: curl_opt.enabled(),
     fallback: 'curl',
@@ -615,15 +620,18 @@ if build_client and not curl_opt.disabled()
     curl_header_dep = curl_dep.partial_dependency(compile_args: true, includes: true)
     if use_curl_dlopen
       client_deps += curl_header_dep
+      server_deps += curl_header_dep
     else
       client_deps += curl_dep
+      server_deps += curl_dep
     endif
-    server_deps += curl_header_dep
   endif
 endif
 
 if use_curl
-  client_src += 'code/client/cl_curl.cpp'
+  if build_client
+    client_src += 'code/client/cl_curl.cpp'
+  endif
   common_c_args += ['-DUSE_CURL'] + curl_c_args
   common_cpp_args += ['-DUSE_CURL'] + curl_c_args
   if use_curl_dlopen
@@ -1118,6 +1126,16 @@ netchan_codec_tests = executable('fnql_netchan_codec_tests',
 )
 test('fnql_netchan_codec', netchan_codec_tests)
 
+dl_sources_tests = executable('fnql_dl_sources_tests',
+  [
+    'tests/dl_sources_tests.cpp',
+    'code/qcommon/dl_sources.cpp',
+  ],
+  include_directories: include_directories('code/qcommon'),
+  cpp_args: common_cpp_args,
+)
+test('fnql_dl_sources', dl_sources_tests)
+
 ql_font_text_tests = executable('fnql_ql_font_text_tests',
   'tests/ql_font_text_tests.cpp',
   cpp_args: common_cpp_args,
@@ -1258,6 +1276,36 @@ png_loader_tests = executable('fnql_png_loader_tests',
 )
 test('fnql_png_loader', png_loader_tests)
 
+svg_vector_deps = []
+if libm.found()
+  svg_vector_deps += libm
+endif
+if freetype_dep.found()
+  svg_vector_deps += freetype_dep
+endif
+svg_vector_tests = executable('fnql_svg_vector_tests',
+  [
+    'tests/svg_vector_tests.c',
+    'code/renderercommon/tr_svg.c',
+    'code/renderercommon/tr_vector_font.c',
+    'code/qcommon/puff.c',
+  ],
+  include_directories: include_directories('code/renderercommon', 'code/qcommon'),
+  c_args: common_c_args,
+  dependencies: svg_vector_deps,
+)
+test('fnql_svg_vector', svg_vector_tests)
+if host_machine.cpu_family() == 'x86_64'
+  foreach cache_test : ['asset_cache', 'vk_vertex_cache']
+    cache_exe = executable('fnql_' + cache_test + '_tests',
+      'tests/' + cache_test + '_tests.c', c_args: common_c_args)
+    test('fnql_' + cache_test, cache_exe)
+  endforeach
+endif
+test('fnql_vector_renderer_source', python,
+  args: files('tests/vector_renderer_source_tests.py'),
+)
+
 netchan_safety_tests = executable('fnql_netchan_safety_tests',
   'tests/netchan_safety_tests.cpp',
   include_directories: include_directories('code/qcommon'),
@@ -1285,6 +1333,14 @@ client_cvar_compat_tests = executable('fnql_client_cvar_compat_tests',
   cpp_args: common_cpp_args,
 )
 test('fnql_client_cvar_compat', client_cvar_compat_tests)
+
+if win32
+  win_qos_tests = executable('fnql_win_qos_tests',
+    'tests/win_qos_tests.cpp',
+    cpp_args: common_cpp_args,
+  )
+  test('fnql_win_qos', win_qos_tests)
+endif
 test('fnql_client_cvar_compat_source', python,
   args: files('tests/client_cvar_compat_source_tests.py'),
 )

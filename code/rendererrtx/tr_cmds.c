@@ -703,16 +703,28 @@ RE_StretchPic
 void RE_StretchPic( float x, float y, float w, float h,
 					float s1, float t1, float s2, float t2, qhandle_t hShader ) {
 	stretchPicCommand_t	*cmd;
+	shader_t *shader;
+	shader_t *vecShader = NULL;
+	float vs1 = s1, vt1 = t1, vs2 = s2, vt2 = t2;
 
 	if ( !tr.registered ) {
 		return;
+	}
+	shader = R_GetShaderByHandle( hShader );
+	if ( R_VectorResolveStretchPic( shader, w, h, s1, t1, s2, t2,
+			&vecShader, &vs1, &vt1, &vs2, &vt2 ) ) {
+		shader = vecShader;
+		s1 = vs1;
+		t1 = vt1;
+		s2 = vs2;
+		t2 = vt2;
 	}
 	cmd = R_GetCommandBuffer( sizeof( *cmd ) );
 	if ( !cmd ) {
 		return;
 	}
 	cmd->commandId = RC_STRETCH_PIC;
-	cmd->shader = R_GetShaderByHandle( hShader );
+	cmd->shader = shader;
 	cmd->x = x;
 	cmd->y = y;
 	cmd->w = w;

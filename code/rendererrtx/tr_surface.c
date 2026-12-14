@@ -292,7 +292,14 @@ static void RB_SurfaceSprite( void ) {
 		VectorSubtract( vec3_origin, left, left );
 	}
 
-	RB_AddQuadStamp( backEnd.currentEntity->e.origin, left, up, backEnd.currentEntity->e.shader );
+	if ( backEnd.currentEntity->hasVectorUV ) {
+		RB_AddQuadStampExt( backEnd.currentEntity->e.origin, left, up,
+			backEnd.currentEntity->e.shader,
+			backEnd.currentEntity->vectorUV[0], backEnd.currentEntity->vectorUV[1],
+			backEnd.currentEntity->vectorUV[2], backEnd.currentEntity->vectorUV[3] );
+	} else {
+		RB_AddQuadStamp( backEnd.currentEntity->e.origin, left, up, backEnd.currentEntity->e.shader );
+	}
 }
 
 

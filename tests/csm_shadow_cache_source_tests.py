@@ -88,37 +88,58 @@ def check_backend(
     require(signature, "RB_DlightShadowCacheHashFloat( hash, cascade->axis[0][j] )", f"{label} cascade forward axis hash", failures)
     require(signature, "RB_DlightShadowCacheHashFloat( hash, cascade->axis[1][j] )", f"{label} cascade side axis hash", failures)
     require(signature, "RB_DlightShadowCacheHashFloat( hash, cascade->axis[2][j] )", f"{label} cascade up axis hash", failures)
-    require(
-        backend,
-        "static float RB_CSMShadowCacheQuantizeDepth( float value, float texelSize )",
-        f"{label} light-depth bound quantize helper",
-        failures,
-    )
-    require(backend, "return floorf( value / texelSize );", f"{label} light-depth bound quantize floor", failures)
-    require(
-        signature,
-        "RB_CSMShadowCacheQuantizeDepth( cascade->bounds[0][0], cascade->texelSize )",
-        f"{label} quantized min light-depth bound hash",
-        failures,
-    )
-    require(
-        signature,
-        "RB_CSMShadowCacheQuantizeDepth( cascade->bounds[1][0], cascade->texelSize )",
-        f"{label} quantized max light-depth bound hash",
-        failures,
-    )
-    reject(
-        signature,
-        "RB_DlightShadowCacheHashFloat( hash, cascade->bounds[0][0] )",
-        f"{label} raw min light-depth bound hash defeats the atlas cache",
-        failures,
-    )
-    reject(
-        signature,
-        "RB_DlightShadowCacheHashFloat( hash, cascade->bounds[1][0] )",
-        f"{label} raw max light-depth bound hash defeats the atlas cache",
-        failures,
-    )
+    if label == "Vulkan":
+        # Sun depth is now fixed to the map. All three axes must match exactly.
+        require_order(signature, [
+            "for ( j = 0; j < 3; j++ ) {",
+            "cascade->bounds[0][j]", "cascade->bounds[1][j]",
+            "RB_CSMStaticSurface( entityNum, shader, *drawSurf->surface )",
+        ], "camera-independent Vulkan depth hash", failures)
+        world = section(backend, "static int RB_RenderCSMWorld(", "static int RB_RenderCSMShadowCascade(",
+                        "Vulkan static world depth", failures)
+        require_order(world, ["world->firstSurface + i", "RB_CSMStaticSurface(",
+                              "RB_CSMShadowSurfaceCulledForCascade(", "rb_surfaceTable["],
+                      "Vulkan fixed geometry uses the light volume", failures)
+        require_order(render, ["vk_csm_world_available()", "old->bounds", "old->axis",
+                               "vk_clear_csm_tile(", "RB_RenderCSMWorld(", "vk_load_csm_world();",
+                               "RB_RenderCSMShadowCascade("], "restore static tiles before moving casters", failures)
+        api = (ROOT / "code/renderervk/vk.c").read_text(encoding="utf-8")
+        require_order(api, ["static void vk_copy_csm_world(", "qvkCmdPipelineBarrier(",
+                            "qvkCmdCopyImage(", "qvkCmdPipelineBarrier("], "Vulkan depth transfer", failures)
+        bsp = (ROOT / "code/renderervk/tr_bsp.c").read_text(encoding="utf-8")
+        require(bsp, "RB_InvalidateCSMWorld();", "map change resets Vulkan caches", failures)
+    else:
+        require(
+            backend,
+            "static float RB_CSMShadowCacheQuantizeDepth( float value, float texelSize )",
+            f"{label} light-depth bound quantize helper",
+            failures,
+        )
+        require(backend, "return floorf( value / texelSize );", f"{label} light-depth bound quantize floor", failures)
+        require(
+            signature,
+            "RB_CSMShadowCacheQuantizeDepth( cascade->bounds[0][0], cascade->texelSize )",
+            f"{label} quantized min light-depth bound hash",
+            failures,
+        )
+        require(
+            signature,
+            "RB_CSMShadowCacheQuantizeDepth( cascade->bounds[1][0], cascade->texelSize )",
+            f"{label} quantized max light-depth bound hash",
+            failures,
+        )
+        reject(
+            signature,
+            "RB_DlightShadowCacheHashFloat( hash, cascade->bounds[0][0] )",
+            f"{label} raw min light-depth bound hash defeats the atlas cache",
+            failures,
+        )
+        reject(
+            signature,
+            "RB_DlightShadowCacheHashFloat( hash, cascade->bounds[1][0] )",
+            f"{label} raw max light-depth bound hash defeats the atlas cache",
+            failures,
+        )
     require_order(
         signature,
         [
@@ -190,7 +211,25 @@ def check_glx_gpu_pass(failures: list[str]) -> None:
     )
 
     require(public, "#define GLX_GPU_PASS_CSM_SHADOW 15", "GLX CSM GPU pass enum", failures)
-    require(public, "#define GLX_GPU_PASS_COUNT 16", "GLX GPU pass count includes CSM", failures)
+    require(public, "#define GLX_GPU_PASS_CSM_RECEIVER 16", "GLX CSM receiver timer", failures)
+    require(public, "#define GLX_GPU_PASS_STENCIL 17", "GLX stencil timer", failures)
+    require(public, "#define GLX_GPU_PASS_COUNT 18", "GLX GPU pass count includes stencil", failures)
+    require(profiler, 'return "stencil";', "GLX stencil GPU pass name", failures)
+    require(profiler, 'glx: gpu stencil frame %u %.3f ms', "GLX stencil timer result", failures)
+    for api, begin, end in [
+        ("renderer", "GLX_CompatBeginGpuPassTimer( GLX_GPU_PASS_STENCIL )",
+         "GLX_CompatEndGpuPassTimer( GLX_GPU_PASS_STENCIL )"),
+        ("renderervk", 'vk_light_timestamp( "stencil begin" )', 'vk_light_timestamp( "stencil end" )'),
+    ]:
+        source = (ROOT / "code" / api / "tr_backend.c").read_text(encoding="utf-8")
+        draw = section(source, "static qboolean RB_RenderDrawSurfList(", "static void RB_BeginDrawingLitSurfs(",
+                       f"{api} stencil profiling", failures)
+        require_order(draw, [
+            "RB_EndSurface();", "timingStencil && shader != tr.shadowShader", end,
+            "rb_stencilProfile && !timingStencil && shader == tr.shadowShader", begin,
+            "RB_BeginSurface( shader, fogNum );", "RB_EndSurface();", "if ( timingStencil )", end,
+        ], f"{api} stencil timing at shader boundaries and final flush", failures)
+    require(profiler, 'return "csm-receiver";', "GLX CSM receiver pass name", failures)
     require(profiler, 'return "csm-shadow-atlas";', "GLX CSM GPU pass name", failures)
     arb = (ROOT / "code/renderer/tr_arb.c").read_text(encoding="utf-8")
     bsp = (ROOT / "code/renderer/tr_bsp.c").read_text(encoding="utf-8")

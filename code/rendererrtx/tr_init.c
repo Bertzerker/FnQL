@@ -2004,6 +2004,7 @@ static void R_Register( void )
 	R_QLRegisterRendererCvars();
 	R_MigrateQLLightingConfig();
 	R_MigrateFnQ3BloomConfig();
+	R_InitVector();
 
 	// make sure all the commands added here are also removed in R_Shutdown
 	ri.Cmd_AddCommand( "imagelist", R_ImageList_f );
@@ -3235,6 +3236,7 @@ void R_Init( void ) {
 	InitOpenGL();
 
 	R_InitImages();
+	R_PrepareVectorPNGs();
 
 	VarInfo();
 
@@ -3302,6 +3304,7 @@ static void RE_Shutdown( refShutdownCode_t code ) {
 #endif
 
 	R_DoneFreeType();
+	R_ShutdownVector();
 
 #ifdef USE_VULKAN
 	if ( r_device->modified ) {
@@ -3352,6 +3355,7 @@ Touch all images to make sure they are resident
 =============
 */
 static void RE_EndRegistration( void ) {
+	R_EndVectorRegistration();
 #ifdef USE_VULKAN
 	vk_wait_idle();
 	// command buffer is not in recording state at this stage

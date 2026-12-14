@@ -856,6 +856,8 @@ const char *FS_ReferencedWorkshopItems( void );
 
 qboolean FS_CompareZipChecksum( const char *zipfile );
 int		FS_GetZipChecksum( const char *zipfile );
+unsigned int FS_GetZipBuildTime( const char *zipfile );
+void	FS_QueuePakReplacement( const char *downloadedRelPath, const char *targetRelPath );
 
 int		FS_LoadStack( void );
 
@@ -958,7 +960,11 @@ const char *FS_LoadedPakChecksums( qboolean *overflowed );
 qboolean FS_ExcludeReference( void );
 const char *FS_ReferencedPakNames( void );
 const char *FS_ReferencedPakChecksums( void );
+const char *FS_ReferencedPakTimestamps( void );
 const char *FS_ReferencedPakPureChecksums( int maxlen );
+qboolean FS_FindLoadedPakByName( const char *pakName, int *checksumOut, unsigned int *buildTimeOut );
+int FS_GetLoadedNonBasePaks( char *namesOut, int namesLen, int *checksumsOut, unsigned int *buildTimesOut, int maxCount );
+int FS_GetServerReferencedPaks( char *namesOut, int namesLen, int *checksumsOut, int maxCount );
 // Returns a space separated string containing the checksums of all loaded 
 // AND referenced pk3 files. Servers with sv_pure set will get this string 
 // back from clients for pure validation 
@@ -1524,6 +1530,9 @@ void Sys_BeginProfiling( void );
 void Sys_EndProfiling( void );
 
 qboolean Sys_LowPhysicalMemory( void );
+#ifndef DEDICATED
+void Sys_PhysicalMemoryMiB( unsigned *total, unsigned *available );
+#endif
 
 int Sys_MonkeyShouldBeSpanked( void );
 

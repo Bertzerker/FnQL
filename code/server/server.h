@@ -243,6 +243,8 @@ typedef struct client_s {
 
 	// client can decode long strings
 	qboolean		longstr;
+	int				lastPakStatusServerId;
+	int				pakStatusReportsInMap;
 
 	qboolean		justConnected;
 
@@ -433,6 +435,10 @@ void SV_GetUserinfo( int index, char *buffer, int bufferSize );
 
 void SV_SpawnServer( const char *mapname, qboolean killBots );
 void SV_ChangeMaxClients( void );
+void SV_CheckPaks_f( void );
+void SV_PakSync_StartCheck( qboolean verbose );
+void SV_PakSync_Frame( void );
+void SV_PakSync_Shutdown( void );
 
 // Retail Quake Live factory, arena, and map-pool compatibility.
 void SV_FactoryInit( void );

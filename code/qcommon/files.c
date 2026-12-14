@@ -32,6 +32,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "q_shared.h"
 #include "qcommon.h"
 #include "filesystem_write_bounds.h"
+#ifndef DEDICATED
+#include "asset_cache.h"
+#endif
 #include "unzip.h"
 #include "quakelive_pk3_xor.h"
 
@@ -285,6 +288,7 @@ typedef struct pack_s {
 	fileInPack_t*	*hashTable;					// hash table
 	fileInPack_t*	buildBuffer;				// buffer with the filenames etc.
 	int				index;
+	unsigned int	buildDosDate;			// max MS-DOS dosDate across entries (0 if uncomputed)
 
 	int				handleUsed;
 
@@ -354,7 +358,7 @@ static	cvar_t		*fs_excludeReference;
 static	cvar_t		*fs_skipWorkshop;
 
 static	searchpath_t	*fs_searchpaths;
-static	int			fs_readCount;			// total bytes read
+static	uint64_t	fs_readCount;			// total bytes read
 static	int			fs_loadCount;			// total files read
 static	int			fs_loadStack;			// total files in memory
 static	int			fs_packFiles;			// total number of files in all loaded packs
@@ -365,6 +369,14 @@ static	int			fs_dirCount;			// total number of directories in searchpath
 
 static	int			fs_checksumFeed;
 static	unsigned int	fs_quakeLivePk3TempCounter;
+
+#define MAX_PENDING_PAK_REPLACEMENTS 64
+typedef struct {
+	char fromRel[MAX_OSPATH];
+	char toRel[MAX_OSPATH];
+} pendingPakReplacement_t;
+static pendingPakReplacement_t fs_pendingPakReplacements[MAX_PENDING_PAK_REPLACEMENTS];
+static int fs_numPendingPakReplacements = 0;
 
 typedef struct {
 	uint64_t	itemId;
@@ -414,6 +426,79 @@ typedef struct {
 } fileHandleData_t;
 
 static fileHandleData_t	fsh[MAX_FILE_HANDLES];
+
+#ifndef DEDICATED
+static assetPool_t fs_assetPools[ASSET_KINDS];
+static cvar_t *fs_assetCacheMegs;
+
+static void FS_AssetCacheConfigure( void );
+
+static void FS_AssetCacheInfo( void ) {
+	int i;
+	if ( fs_assetCacheMegs && fs_assetCacheMegs->modified ) FS_AssetCacheConfigure();
+	for ( i = 0; i < ASSET_KINDS; ++i ) {
+		const assetPool_t *pool = &fs_assetPools[i];
+		Com_Printf( "PK3 cache %s: %u items, %.2f / %.2f MiB, hits %u misses %u full %u, reused %.2f MiB\n",
+			i == ASSET_IQM ? "IQM" : "textures", pool->count, pool->used / 1048576.0,
+			pool->limit / 1048576.0, pool->hits, pool->misses, pool->skipped, pool->saved / 1048576.0 );
+	}
+}
+
+static void FS_AssetCacheClear( void ) {
+	int i;
+	for ( i = 0; i < ASSET_KINDS; ++i ) {
+		assetPool_t *pool = &fs_assetPools[i];
+		Asset_Purge( pool, NULL );
+		pool->hits = pool->misses = pool->skipped = 0;
+		pool->saved = 0;
+	}
+}
+
+static void FS_AssetCacheConfigure( void ) {
+	unsigned total = 0, available = 0, budget = 0;
+	if ( sizeof( void * ) == 8 && !Q_stricmp( fs_gamedirvar->string, "afterlive" ) ) {
+		Sys_PhysicalMemoryMiB( &total, &available );
+		budget = Asset_BudgetMiB( total, available, fs_assetCacheMegs->integer );
+	}
+	// Reserve a quarter for rigs so large skins cannot displace them.
+	Asset_Resize( &fs_assetPools[ASSET_IQM], (size_t)budget * (1u << 18) );
+	Asset_Resize( &fs_assetPools[ASSET_TEXTURE], 3 * fs_assetPools[ASSET_IQM].limit );
+	fs_assetCacheMegs->modified = qfalse;
+	Com_Printf( "AfterLive PK3 asset budget: %u MiB (RAM %u MiB, available %u MiB)\n", budget, total, available );
+}
+
+static void FS_ReadAsset( fileHandle_t h, void *buf, int len ) {
+	const fileHandleData_t *f = &fsh[h];
+	assetPool_t *pool = NULL;
+	if ( fs_assetCacheMegs && fs_assetCacheMegs->modified ) FS_AssetCacheConfigure();
+	if ( f->zipFile && f->pak && len >= 4096 && len <= 16 * 1024 * 1024 &&
+		!Q_stricmpn( f->name, "models/", 7 ) ) {
+		const char *ext = COM_GetExtension( f->name );
+		if ( !Q_stricmp( ext, "iqm" ) ) {
+			pool = &fs_assetPools[ASSET_IQM];
+		} else if ( !Q_stricmp( ext, "tga" ) || !Q_stricmp( ext, "png" ) ||
+			!Q_stricmp( ext, "jpg" ) || !Q_stricmp( ext, "dds" ) ) {
+			pool = &fs_assetPools[ASSET_TEXTURE];
+		}
+	}
+	if ( pool && pool->limit ) {
+		const unz_s *zip = (const unz_s *)f->handleFiles.file.z;
+		const uint32_t crc = (uint32_t)zip->cur_file_info.crc;
+		// The normal open already applied search order, pure rules and references.
+		// Retain the FS_ReadFile contract: a private writable copy for each reader.
+		if ( zip->pfile_in_zip_read && Asset_Copy( pool, f->pak, f->zipFilePos, crc, buf, len ) ) {
+			fs_readCount += len;
+			return;
+		}
+		if ( FS_Read( buf, len, h ) == len && zip->pfile_in_zip_read &&
+			zip->pfile_in_zip_read->rest_read_uncompressed == 0 ) {
+			Asset_Keep( pool, f->pak, f->zipFilePos, crc, buf, len );
+		}
+	} else {
+		FS_Read( buf, len, h );
+	}
+}
+#endif
 
 // TTimo - https://zerowing.idsoftware.com/bugzilla/show_bug.cgi?id=540
 // whether we did a reorder on the current search path when joining the server
@@ -2249,6 +2334,14 @@ separate file or a ZIP file.
 */
 extern qboolean		com_fullyInitialized;
 
+static qboolean FS_IsUserCustomHudFile( const char *filename ) {
+	if ( !filename ) {
+		return qfalse;
+	}
+	return ( !Q_stricmp( filename, "ui/afterlive_custom_hud.menu" ) ||
+		!Q_stricmp( filename, "ui/afterlive_custom_hud.txt" ) );
+}
+
 int FS_FOpenFileRead( const char *filename, fileHandle_t *file, qboolean uniqueFILE ) {
 	const searchpath_t	*search;
 	char			*netpath;
@@ -2307,7 +2400,7 @@ int FS_FOpenFileRead( const char *filename, fileHandle_t *file, qboolean uniqueF
 					}
 					pakFile = pakFile->next;
 				} while ( pakFile != NULL );
-			} else if ( search->dir && search->policy != DIR_DENY ) {
+			} else if ( search->dir && ( search->policy != DIR_DENY || FS_IsUserCustomHudFile( filename ) ) ) {
 				dir = search->dir;
 				netpath = FS_BuildSearchPathOSPath( dir, filename );
 				if ( netpath[0] == '\0' ) {
@@ -2352,7 +2445,7 @@ int FS_FOpenFileRead( const char *filename, fileHandle_t *file, qboolean uniqueF
 				}
 				pakFile = pakFile->next;
 			} while ( pakFile != NULL );
-		} else if ( search->dir && search->policy != DIR_DENY ) {
+		} else if ( search->dir && ( search->policy != DIR_DENY || FS_IsUserCustomHudFile( filename ) ) ) {
 			// check a file in the directory tree
 			dir = search->dir;
 
@@ -3480,7 +3573,11 @@ int FS_ReadFile( const char *qpath, void **buffer ) {
 	buf = Hunk_AllocateTempMemory( len + 1 );
 	*buffer = buf;
 
+#ifndef DEDICATED
+	FS_ReadAsset( h, buf, len );
+#else
 	FS_Read( buf, len, h );
+#endif
 
 	fs_loadCount++;
 	fs_loadStack++;
@@ -4600,6 +4697,9 @@ static pack_t *FS_LoadZipFile( const char *zipfile )
 		if ( file_info.uncompressed_size > 0 ) {
 			fs_headerLongs[fs_numHeaderLongs++] = LittleLong( file_info.crc );
 		}
+		if ( (unsigned int)file_info.dosDate > pack->buildDosDate ) {
+			pack->buildDosDate = (unsigned int)file_info.dosDate;
+		}
 
 		FS_ConvertFilename( filename_inzip );
 		if ( !FS_BannedPakFile( filename_inzip ) ) {
@@ -4841,6 +4941,10 @@ Frees a pak structure and releases all associated resources
 */
 static void FS_FreePak( pack_t *pak )
 {
+#ifndef DEDICATED
+	Asset_Purge( &fs_assetPools[ASSET_IQM], pak );
+	Asset_Purge( &fs_assetPools[ASSET_TEXTURE], pak );
+#endif
 	if ( pak->handle )
 	{
 #ifdef USE_HANDLE_CACHE
@@ -4916,6 +5020,110 @@ int FS_GetZipChecksum( const char *zipfile )
 
 	return checksum;
 } 
+
+static unsigned int FS_ScanZipMaxDosDate( const char *zipfile )
+{
+	unzFile uf;
+	unz_global_info gi;
+	unz_file_info file_info;
+	char filename_inzip[MAX_ZPATH];
+	unsigned long i;
+	unsigned int maxDate = 0;
+
+	if ( !zipfile || !zipfile[0] ) {
+		return 0;
+	}
+	uf = unzOpen( zipfile );
+	if ( uf == NULL ) {
+		return 0;
+	}
+	if ( unzGetGlobalInfo( uf, &gi ) == UNZ_OK ) {
+		unzGoToFirstFile( uf );
+		for ( i = 0; i < (unsigned long)gi.number_entry; i++ ) {
+			if ( unzGetCurrentFileInfo( uf, &file_info, filename_inzip, sizeof( filename_inzip ), NULL, 0, NULL, 0 ) != UNZ_OK ) {
+				break;
+			}
+			if ( (unsigned int)file_info.dosDate > maxDate ) {
+				maxDate = (unsigned int)file_info.dosDate;
+			}
+			unzGoToNextFile( uf );
+		}
+	}
+	unzClose( uf );
+	return maxDate;
+}
+
+unsigned int FS_GetZipBuildTime( const char *zipfile )
+{
+	return FS_ScanZipMaxDosDate( zipfile );
+}
+
+static unsigned int FS_GetPackBuildDosDate( pack_t *pack )
+{
+	if ( !pack ) {
+		return 0;
+	}
+	if ( pack->buildDosDate == 0 && pack->format == PACK_FORMAT_PK3 ) {
+		const char *path = ( pack->readFilename && pack->readFilename[0] ) ? pack->readFilename : pack->pakFilename;
+		pack->buildDosDate = FS_ScanZipMaxDosDate( path );
+	}
+	return pack->buildDosDate;
+}
+
+void FS_QueuePakReplacement( const char *downloadedRelPath, const char *targetRelPath )
+{
+	int i;
+	if ( !downloadedRelPath || !downloadedRelPath[0] || !targetRelPath || !targetRelPath[0] ) {
+		return;
+	}
+	if ( Q_stricmp( downloadedRelPath, targetRelPath ) == 0 ) {
+		return;
+	}
+	for ( i = 0; i < fs_numPendingPakReplacements; i++ ) {
+		if ( Q_stricmp( fs_pendingPakReplacements[i].toRel, targetRelPath ) == 0 ) {
+			Q_strncpyz( fs_pendingPakReplacements[i].fromRel, downloadedRelPath, sizeof( fs_pendingPakReplacements[i].fromRel ) );
+			return;
+		}
+	}
+	if ( fs_numPendingPakReplacements < MAX_PENDING_PAK_REPLACEMENTS ) {
+		Q_strncpyz( fs_pendingPakReplacements[fs_numPendingPakReplacements].fromRel, downloadedRelPath, sizeof( fs_pendingPakReplacements[0].fromRel ) );
+		Q_strncpyz( fs_pendingPakReplacements[fs_numPendingPakReplacements].toRel, targetRelPath, sizeof( fs_pendingPakReplacements[0].toRel ) );
+		fs_numPendingPakReplacements++;
+	}
+}
+
+static void FS_ApplyPendingPakReplacements( void )
+{
+	int i;
+	char fromOS[MAX_OSPATH * 3 + 1];
+	char toOS[MAX_OSPATH * 3 + 1];
+
+	if ( !fs_homepath || !fs_homepath->string[0] || fs_numPendingPakReplacements <= 0 ) {
+		fs_numPendingPakReplacements = 0;
+		return;
+	}
+
+	for ( i = 0; i < fs_numPendingPakReplacements; i++ ) {
+		FILE *checkSrc;
+		Q_strncpyz( fromOS, FS_BuildOSPath( fs_homepath->string, fs_pendingPakReplacements[i].fromRel, NULL ), sizeof( fromOS ) );
+		Q_strncpyz( toOS, FS_BuildOSPath( fs_homepath->string, fs_pendingPakReplacements[i].toRel, NULL ), sizeof( toOS ) );
+		if ( !fromOS[0] || !toOS[0] ) {
+			continue;
+		}
+		checkSrc = fopen( fromOS, "rb" );
+		if ( !checkSrc ) {
+			continue;
+		}
+		fclose( checkSrc );
+		remove( toOS );
+		if ( rename( fromOS, toOS ) != 0 ) {
+			Com_Printf( S_COLOR_YELLOW "WARNING: Could not replace outdated pak '%s' with '%s'\n", toOS, fromOS );
+		} else {
+			Com_Printf( "Updated local pak '%s'\n", fs_pendingPakReplacements[i].toRel );
+		}
+	}
+	fs_numPendingPakReplacements = 0;
+}
 
 
 /*
@@ -6373,6 +6581,12 @@ void FS_Shutdown( qboolean closemfp )
 	searchpath_t	*p, *next;
 	int i;
 
+#ifndef DEDICATED
+	if ( closemfp ) FS_AssetCacheClear();
+	Cmd_RemoveCommand( "fs_assetCacheInfo" );
+	Cmd_RemoveCommand( "fs_assetCacheClear" );
+#endif
+
 	// close opened files
 	if ( closemfp ) 
 	{
@@ -6651,6 +6865,15 @@ static void FS_Startup( void ) {
 	if ( FS_IsBaseGame( fs_gamedirvar->string ) ) {
 		Cvar_ForceReset( "fs_game" );
 	}
+
+#ifndef DEDICATED
+	fs_assetCacheMegs = Cvar_Get( "fs_assetCacheMegs", "-1", CVAR_ARCHIVE_ND );
+	Cvar_CheckRange( fs_assetCacheMegs, "-1", "1024", CV_INTEGER );
+	Cvar_SetDescription( fs_assetCacheMegs, "AfterLive x64 CPU cache for unpacked PK3 models and textures. -1 auto, 0 off, positive MiB limited by available RAM." );
+	FS_AssetCacheConfigure();
+	Cmd_AddCommand( "fs_assetCacheInfo", FS_AssetCacheInfo );
+	Cmd_AddCommand( "fs_assetCacheClear", FS_AssetCacheClear );
+#endif
 
 	fs_excludeReference = Cvar_Get( "fs_excludeReference", "", CVAR_ARCHIVE_ND | CVAR_LATCH );
 	Cvar_SetDescription( fs_excludeReference,
@@ -7244,6 +7467,167 @@ const char *FS_ReferencedPakNames( void ) {
 
 /*
 =====================
+FS_ReferencedPakTimestamps
+
+Returns a space separated string containing packed MS-DOS build timestamps (hex)
+for all referenced pk3 files, in the exact same order as FS_ReferencedPakNames.
+=====================
+*/
+const char *FS_ReferencedPakTimestamps( void ) {
+	static char info[BIG_INFO_STRING];
+	const searchpath_t *search;
+	info[0] = '\0';
+
+	for ( search = fs_searchpaths ; search ; search = search->next ) {
+		if ( search->pack ) {
+			unsigned int ts;
+			if ( search->pack->exclude ) {
+				continue;
+			}
+			if ( search->pack->referenced || !FS_IsBaseGame( search->pack->pakGamename ) ) {
+				ts = FS_GetPackBuildDosDate( search->pack );
+				if ( *info != '\0' ) {
+					Q_strcat( info, sizeof( info ), " " );
+				}
+				Q_strcat( info, sizeof( info ), va( "%08x", ts ) );
+			}
+		}
+	}
+
+	return info;
+}
+
+
+/*
+=====================
+FS_FindLoadedPakByName
+
+Finds a loaded pack matching <gamedir>/<pakname>[.pk3|.pak].
+=====================
+*/
+qboolean FS_FindLoadedPakByName( const char *pakName, int *checksumOut, unsigned int *buildTimeOut ) {
+	const searchpath_t *search;
+	char target[MAX_OSPATH];
+	const char *packExt;
+	char candidate[MAX_OSPATH];
+
+	if ( !pakName || !pakName[0] ) {
+		return qfalse;
+	}
+
+	Q_strncpyz( target, pakName, sizeof( target ) );
+	if ( !FS_StripExt( target, ".pk3" ) ) {
+		FS_StripExt( target, ".pak" );
+	}
+
+	for ( search = fs_searchpaths ; search ; search = search->next ) {
+		if ( !search->pack ) {
+			continue;
+		}
+		packExt = search->pack->format == PACK_FORMAT_PAK ? ".pak" : "";
+		Com_sprintf( candidate, sizeof( candidate ), "%s/%s%s", search->pack->pakGamename, search->pack->pakBasename, packExt );
+		FS_StripExt( candidate, ".pak" );
+		if ( Q_stricmp( candidate, target ) == 0 ) {
+			if ( checksumOut ) {
+				*checksumOut = search->pack->checksum;
+			}
+			if ( buildTimeOut ) {
+				*buildTimeOut = FS_GetPackBuildDosDate( search->pack );
+			}
+			return qtrue;
+		}
+	}
+
+	return qfalse;
+}
+
+
+/*
+=====================
+FS_GetLoadedNonBasePaks
+
+Populates namesOut (space-separated), checksumsOut, and buildTimesOut for all
+loaded non-basegame paks (e.g. afterlive/*), plus any referenced base paks.
+=====================
+*/
+int FS_GetLoadedNonBasePaks( char *namesOut, int namesLen, int *checksumsOut, unsigned int *buildTimesOut, int maxCount ) {
+	const searchpath_t *search;
+	const char *packExt;
+	char pakName[MAX_OSPATH];
+	int count = 0;
+
+	if ( namesOut && namesLen > 0 ) {
+		namesOut[0] = '\0';
+	}
+
+	for ( search = fs_searchpaths ; search ; search = search->next ) {
+		if ( !search->pack || search->pack->exclude ) {
+			continue;
+		}
+		if ( search->pack->referenced || !FS_IsBaseGame( search->pack->pakGamename ) ) {
+			if ( count >= maxCount ) {
+				break;
+			}
+			packExt = search->pack->format == PACK_FORMAT_PAK ? ".pak" : ".pk3";
+			Com_sprintf( pakName, sizeof( pakName ), "%s/%s%s", search->pack->pakGamename, search->pack->pakBasename, packExt );
+			if ( namesOut && namesLen > 0 ) {
+				if ( namesOut[0] != '\0' ) {
+					Q_strcat( namesOut, namesLen, " " );
+				}
+				Q_strcat( namesOut, namesLen, pakName );
+			}
+			if ( checksumsOut ) {
+				checksumsOut[count] = search->pack->checksum;
+			}
+			if ( buildTimesOut ) {
+				buildTimesOut[count] = FS_GetPackBuildDosDate( search->pack );
+			}
+			count++;
+		}
+	}
+
+	return count;
+}
+
+
+/*
+=====================
+FS_GetServerReferencedPaks
+
+Populates namesOut (space-separated) and checksumsOut from the server's
+referenced pak list (set via FS_PureServerSetReferencedPaks).
+=====================
+*/
+int FS_GetServerReferencedPaks( char *namesOut, int namesLen, int *checksumsOut, int maxCount ) {
+	int i;
+	int count = 0;
+
+	if ( namesOut && namesLen > 0 ) {
+		namesOut[0] = '\0';
+	}
+
+	for ( i = 0; i < fs_numServerReferencedPaks && count < maxCount; i++ ) {
+		if ( !fs_serverReferencedPakNames[i] || !fs_serverReferencedPakNames[i][0] ) {
+			continue;
+		}
+		if ( namesOut && namesLen > 0 ) {
+			if ( namesOut[0] != '\0' ) {
+				Q_strcat( namesOut, namesLen, " " );
+			}
+			Q_strcat( namesOut, namesLen, fs_serverReferencedPakNames[i] );
+		}
+		if ( checksumsOut ) {
+			checksumsOut[count] = fs_serverReferencedPaks[i];
+		}
+		count++;
+	}
+
+	return count;
+}
+
+
+/*
+=====================
 FS_ClearPakReferences
 =====================
 */
@@ -7447,6 +7831,9 @@ void FS_Restart( int checksumFeed ) {
 
 	// free anything we currently have loaded
 	FS_Shutdown( qfalse );
+
+	// Promote any newly downloaded paks over outdated local copies while pak handles are closed
+	FS_ApplyPendingPakReplacements();
 
 	// set the checksum feed
 	fs_checksumFeed = checksumFeed;

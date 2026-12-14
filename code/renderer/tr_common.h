@@ -144,6 +144,8 @@ void R_LoadJPG( const char *name, byte **pic, int *width, int *height );
 void R_LoadPCX( const char *name, byte **pic, int *width, int *height );
 void R_LoadPNG( const char *name, byte **pic, int *width, int *height );
 void R_SavePNG( const char *name, int width, int height, const byte *pic, int padlen );
+qboolean R_SavePNGRGBA( const char *name, int width, int height, const byte *rgba,
+	const char *keyword, const char *text );
 void R_LoadTGA( const char *name, byte **pic, int *width, int *height );
 void R_LoadWAL( const char *name, byte **pic, int *width, int *height );
 

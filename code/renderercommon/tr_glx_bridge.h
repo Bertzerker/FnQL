@@ -110,6 +110,20 @@ static ID_INLINE void GLX_CompatEndGpuPassTimer( int pass )
 #endif
 }
 
+static ID_INLINE void GLX_CompatBeginSunInterior( void )
+{
+#ifdef RENDERER_GLX
+	GLX_Renderer_SetSunInterior( qtrue );
+#endif
+}
+
+static ID_INLINE void GLX_CompatEndSunInterior( void )
+{
+#ifdef RENDERER_GLX
+	GLX_Renderer_SetSunInterior( qfalse );
+#endif
+}
+
 static ID_INLINE void GLX_CompatFrameComplete( void )
 {
 #ifdef RENDERER_GLX
@@ -583,6 +597,18 @@ static ID_INLINE void GLX_CompatRecordImageColorAudit( int colorSpace, qboolean 
 	(void)srgbDecode;
 #endif
 }
+
+#ifdef RENDERER_GLX
+static ID_INLINE qboolean GLX_CompatBeginAsyncFrame( qboolean allow )
+{
+	return GLX_Renderer_BeginAsyncFrame( allow );
+}
+
+static ID_INLINE qboolean GLX_CompatIQMRanges( glxIQMRanges_t *ranges )
+{
+	return GLX_Renderer_IQMRanges( ranges );
+}
+#endif
 
 static ID_INLINE qboolean GLX_CompatStreamReserve( int bytes, int alignment,
 	glxStreamReservation_t *reservation )

@@ -22,6 +22,7 @@ version.
 #include "../qcommon/qcommon.h"
 #include "../renderercommon/tr_public.h"
 #include "ql_font_text.h"
+#include "tr_vector.h"
 #include <stdio.h>
 
 #if defined( _WIN32 )
@@ -641,6 +642,9 @@ qboolean RE_GetScaledFontMetrics( int fontHandle, float scale, float *outAscent,
 	if ( outAscent ) *outAscent = 0.0f;
 	if ( outDescent ) *outDescent = 0.0f;
 	if ( outLineHeight ) *outLineHeight = 0.0f;
+	if ( R_VectorTextTryGetMetrics( fontHandle, scale, outAscent, outDescent, outLineHeight ) ) {
+		return qtrue;
+	}
 #ifdef BUILD_FONTSTASH
 	if ( qlHostFonts.ready && qlHostFonts.stash && scale > 0.0f ) {
 		const int faceId = QL_ResolveHostFaceId( fontHandle );
@@ -673,6 +677,9 @@ qhandle_t RE_GetFontAtlasDebugShader( int *outWidth, int *outHeight ) {
 
 void RE_DrawScaledText( int x, int y, const char *text, int fontHandle,
 	float scale, int limit, float *maxX, qboolean forceColor ) {
+	if ( R_VectorTextTryDraw( x, y, text, fontHandle, scale, limit, maxX, forceColor ) ) {
+		return;
+	}
 #ifdef BUILD_FONTSTASH
 	if ( qlHostFonts.ready && qlHostFonts.stash && text ) {
 		const int faceId = QL_ResolveHostFaceId( fontHandle );
@@ -693,6 +700,9 @@ void RE_MeasureScaledText( const char *text, const char *end, int fontHandle,
 	int i;
 	if ( bounds ) {
 		for ( i = 0; i < 5; ++i ) bounds[i] = 0.0f;
+	}
+	if ( R_VectorTextTryMeasure( text, end, fontHandle, scale, limit, bounds ) ) {
+		return;
 	}
 #ifdef BUILD_FONTSTASH
 	if ( qlHostFonts.ready && qlHostFonts.stash && text ) {

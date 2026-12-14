@@ -58,3 +58,52 @@
 .game-settings section .fnql-cvar .val > input[type="text"] {
   width: 100%;
 }
+
+.game-settings section .fnql-xhair-body {
+  display: flex;
+  gap: 16px;
+  margin: 8px 0 12px;
+  align-items: flex-start;
+}
+
+.game-settings section .fnql-xhair-bar,
+.game-settings section .fnql-xhair-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.game-settings section .fnql-xhair-btn {
+  padding: 4px 10px;
+  background: #1a2833;
+  color: #dbe9f5;
+  border: 1px solid #355269;
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.game-settings section .fnql-xhair-btn:hover {
+  background: #243949;
+  border-color: #63aad8;
+}
+
+.game-settings section .fnql-xhair-canvas {
+  display: block;
+  border: 1px solid #355269;
+}
+
+.game-settings section .fnql-xhair-swatches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 340px;
+  margin-bottom: 6px;
+}
+
+.game-settings section .fnql-xhair-swatch {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border: 1px solid #444;
+}

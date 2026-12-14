@@ -20,6 +20,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 #include "tr_local.h"
+#include "../renderercommon/tr_baked_lighting.h"
 #include "tr_glx_compat.h"
 
 /*
@@ -130,6 +131,8 @@ static void GLX_RecordStaticWorldPacketGroup( const shader_t *shader, int surfac
 	int indexBytes = 0;
 
 	if ( shader ) {
+		// Offset addresses the position stream. Bytes account for all
+		// attributes, including normals and stage data in separate streams.
 		vertexOffset = shader->vboOffset;
 		indexOffset = shader->iboOffset;
 		vertexBytes = vertexes * (int)( sizeof( tess.xyz[0] ) + sizeof( tess.normal[0] ) + shader->svarsSize );
@@ -212,6 +215,9 @@ typedef struct vbo_item_s {
 	int			soft_offset;   // host-visible, absolute
 	int			num_indexes;
 	int			num_vertexes;
+#ifdef RENDERER_GLX
+	int			bakedFacing;
+#endif
 } vbo_item_t;
 
 typedef struct ibo_item_s {
@@ -223,6 +229,12 @@ typedef struct vbo_s {
 	byte *vbo_buffer;
 	int vbo_offset;
 	int vbo_size;
+#if defined( RENDERER_GLX ) && defined( USE_PMLIGHT )
+	int worldNormalOffset;
+	int worldLightOffset;
+	int mergedLightIndexes, mergedLightItems;
+	int stageOffset;
+#endif
 
 	byte *ibo_buffer;
 	int ibo_offset;
@@ -692,6 +704,14 @@ static qboolean isStaticShader( shader_t *shader )
 
 	shader->isStaticShader = qtrue;
 
+#if defined( RENDERER_GLX ) && defined( USE_PMLIGHT )
+	// One UV pair per world vertex is addressed by the same base as XYZ
+	// and normal. Reuse an existing stage slot wherever possible.
+	if ( shader->lightingStage < 0 || shader->lightingStage >= i || (unsigned)shader->lightingBundle > 1 ||
+		!( shader->stages[shader->lightingStage]->tessFlags & ( shader->lightingBundle ? TESS_ST1 : TESS_ST0 ) ) ) {
+		svarsSize += sizeof( vec2_t );
+	}
+#endif
 	// TODO: alloc separate structure?
 	shader->svarsSize = svarsSize;
 	shader->iboOffset = -1;
@@ -759,15 +779,22 @@ static void VBO_AddGeometry( vbo_t *vbo, vbo_item_t *vi, shaderCommands_t *input
 		input->shader->iboOffset = vbo->ibo_offset;
 		vbo->ibo_offset += input->shader->numIndexes * sizeof( input->indexes[0] );
 
-		// allocate xyz + normals + svars
+		// A shared position and normal stream lets a depth pass select different
+		// materials by base vertex. Regular passes still use per-shader offsets.
 		input->shader->vboOffset = vbo->vbo_offset;
-		vbo->vbo_offset += input->shader->numVertexes * ( sizeof( input->xyz[0] ) + sizeof( input->normal[0] ) + input->shader->svarsSize );
-
-		// go to normals offset
-		input->shader->normalOffset = input->shader->vboOffset + input->shader->numVertexes * sizeof( input->xyz[0] );
-
-		// go to first color offset
-		offs = input->shader->normalOffset + input->shader->numVertexes * sizeof( input->normal[0] );
+#if defined( RENDERER_GLX ) && defined( USE_PMLIGHT )
+		if ( vbo->worldNormalOffset ) {
+			input->shader->normalOffset = vbo->worldNormalOffset + input->shader->vboOffset;
+			vbo->vbo_offset += input->shader->numVertexes * sizeof( input->xyz[0] );
+			offs = vbo->stageOffset;
+			vbo->stageOffset += input->shader->numVertexes * ( input->shader->svarsSize - sizeof( vec2_t ) );
+		} else
+#endif
+		{
+			input->shader->normalOffset = input->shader->vboOffset + input->shader->numVertexes * sizeof( input->xyz[0] );
+			offs = input->shader->normalOffset + input->shader->numVertexes * sizeof( input->normal[0] );
+			vbo->vbo_offset = offs + input->shader->numVertexes * input->shader->svarsSize;
+		}
 
 		for ( i = 0; i < MAX_VBO_STAGES; i++ )
 		{
@@ -775,13 +802,19 @@ static void VBO_AddGeometry( vbo_t *vbo, vbo_item_t *vi, shaderCommands_t *input
 			if ( !pStage )
 				break;
 			pStage->color_offset = offs; offs += input->shader->numVertexes * sizeof( tess.svars.colors[0] );
-			if ( pStage->tessFlags & TESS_ST0 )
-			{
-				pStage->tex_offset[0] = offs; offs += input->shader->numVertexes * sizeof( tess.svars.texcoords[0][0] );
-			}
-			if ( pStage->tessFlags & TESS_ST1 )
-			{
-				pStage->tex_offset[1] = offs; offs += input->shader->numVertexes * sizeof( tess.svars.texcoords[1][0] );
+			for ( int unit = 0; unit < 2; ++unit ) {
+				if ( !( pStage->tessFlags & ( unit ? TESS_ST1 : TESS_ST0 ) ) ) {
+					continue;
+				}
+#if defined( RENDERER_GLX ) && defined( USE_PMLIGHT )
+				if ( vbo->worldLightOffset && i == input->shader->lightingStage && unit == input->shader->lightingBundle ) {
+					const int base = input->shader->vboOffset / sizeof( input->xyz[0] );
+					pStage->tex_offset[unit] = vbo->worldLightOffset + base * sizeof( vec2_t );
+					continue;
+				}
+#endif
+				pStage->tex_offset[unit] = offs;
+				offs += input->shader->numVertexes * sizeof( tess.svars.texcoords[unit][0] );
 			}
 		}
 
@@ -789,6 +822,22 @@ static void VBO_AddGeometry( vbo_t *vbo, vbo_item_t *vi, shaderCommands_t *input
 		input->shader->curIndexes = 0;
 	}
 
+#if defined( RENDERER_GLX ) && defined( USE_PMLIGHT )
+	// Classify the actual triangles once while their positions are on the
+	// CPU. A patch can arrive in several chunks and can fold over itself.
+	if ( R_BakedSunActive() && (input->surfType == SF_GRID || input->surfType == SF_TRIANGLES) ) {
+		if ( input->shader->cullType == CT_TWO_SIDED ) {
+			vi->bakedFacing = BAKED_TOWARD_SUN | BAKED_AWAY_FROM_SUN;
+		} else {
+			for ( i = 0; i + 2 < input->numIndexes; i += 3 ) {
+				const glIndex_t *idx = input->indexes + i;
+				const int flip = input->shader->cullType == CT_BACK_SIDED;
+				vi->bakedFacing |= R_BakedTriangleFacing( input->xyz[idx[0]],
+					input->xyz[idx[1+flip]], input->xyz[idx[2-flip]], NULL );
+			}
+		}
+	}
+#endif
 	// shift indexes relative to current shader
 	for ( i = 0; i < input->numIndexes; i++ )
 		input->indexes[ i ] += input->shader->curVertexes;
@@ -952,6 +1001,21 @@ static void VBO_BindIndex( qboolean enable )
 }
 
 
+#if defined( RENDERER_GLX ) && !defined( NDEBUG )
+void VBO_AssertClientArrays( const char *pass )
+{
+	if ( qglBindBufferARB ) {
+		GLint vertexBuffer, indexBuffer;
+		qglGetIntegerv( GL_ARRAY_BUFFER_BINDING_ARB, &vertexBuffer );
+		qglGetIntegerv( GL_ELEMENT_ARRAY_BUFFER_BINDING_ARB, &indexBuffer );
+		if ( vertexBuffer != 0 || indexBuffer != 0 ) {
+			ri.Error( ERR_DROP, "GLX client-array %s has buffers bound (vertex %d, index %d)",
+				pass, vertexBuffer, indexBuffer );
+		}
+	}
+}
+#endif
+
 void VBO_UnBind( void )
 {
 	if ( curr_index_bind )
@@ -1006,6 +1070,140 @@ int VBO_WorldSurfaceItemIndex( const surfaceType_t *surface )
 	}
 }
 
+static qboolean VBO_BeginDepthCasterDraw( void )
+{
+	if ( !depthCasterActive ) {
+		if ( curr_vertex_bind ) {
+			return qfalse; // unexpected binding owner; use the tess path
+		}
+		VBO_BindData();
+		GL_ClientState( 1, CLS_NONE );
+		GL_ClientState( 0, CLS_NORMAL_ARRAY );
+		depthCasterVertexOffset = -1;
+		depthCasterNormalOffset = -1;
+		depthCasterActive = qtrue;
+	}
+
+	return qtrue;
+}
+
+#ifdef RENDERER_GLX
+// Only visibility changes between faces. Rebase the short visible runs
+// into the existing soft index scratch. Positions and normals stay on GPU.
+static int pointCasterIndexes;
+static cullType_t pointCasterCull;
+
+void VBO_FlushPointCasters( void )
+{
+	if ( !pointCasterIndexes ) {
+		return;
+	}
+	GL_Cull( pointCasterCull );
+	VBO_BindIndex( qfalse );
+	if ( depthCasterVertexOffset != 0 || depthCasterNormalOffset != world_vbo.worldNormalOffset ) {
+		qglVertexPointer( 3, GL_FLOAT, sizeof( tess.xyz[0] ), NULL );
+		qglNormalPointer( GL_FLOAT, sizeof( tess.normal[0] ), (const GLvoid *)(intptr_t)world_vbo.worldNormalOffset );
+		depthCasterVertexOffset = 0;
+		depthCasterNormalOffset = world_vbo.worldNormalOffset;
+	}
+	GLX_CompatDrawElements( GL_TRIANGLES, pointCasterIndexes, GL_INDEX_TYPE,
+		world_vbo.soft_buffer, GLX_LEGACY_DELEGATION_VBO_SOFT, GLX_DRAW_VBO_SOFT );
+	backEnd.pc.c_dlightShadowAtlasDraws++;
+	pointCasterIndexes = 0;
+}
+
+static const vbo_item_t *VBO_WorldItem( const shader_t *shader, int itemIndex )
+{
+	const vbo_item_t *vi;
+	const int capacity = world_vbo.ibo_size / sizeof( glIndex_t );
+	if ( !world_vbo.worldNormalOffset || !world_vbo.items || !shader || itemIndex <= 0 ||
+		itemIndex > world_vbo.items_count || shader->vboOffset < 0 ||
+		shader->normalOffset != world_vbo.worldNormalOffset + shader->vboOffset ) {
+		return NULL;
+	}
+	vi = &world_vbo.items[itemIndex];
+	if ( vi->index_offset < 0 || vi->num_indexes <= 0 || vi->num_indexes > capacity ||
+		vi->soft_offset < 0 || vi->soft_offset > world_vbo.ibo_size - vi->num_indexes * (int)sizeof( glIndex_t ) ||
+		vi->soft_offset != shader->iboOffset + vi->index_offset * (int)sizeof( glIndex_t ) ) {
+		return NULL;
+	}
+	return vi;
+}
+
+static void VBO_AppendWorldItem( const shader_t *shader, const vbo_item_t *vi, int *count )
+{
+	const glIndex_t *source = (const glIndex_t *)(world_vbo.ibo_buffer + vi->soft_offset);
+	glIndex_t *out = world_vbo.soft_buffer + *count;
+	const glIndex_t base = shader->vboOffset / sizeof( tess.xyz[0] );
+	int i;
+	for ( i = 0; i < vi->num_indexes; ++i ) {
+		out[i] = source[i] + base;
+	}
+	*count += vi->num_indexes;
+}
+
+qboolean VBO_QueuePointCaster( const shader_t *shader, int itemIndex, cullType_t cull )
+{
+	const vbo_item_t *vi = VBO_WorldItem( shader, itemIndex );
+	const int capacity = world_vbo.ibo_size / sizeof( glIndex_t );
+	if ( !vi || !VBO_BeginDepthCasterDraw() ) {
+		return qfalse;
+	}
+	if ( pointCasterIndexes > capacity - vi->num_indexes || pointCasterCull != cull ) {
+		VBO_FlushPointCasters();
+	}
+	pointCasterCull = cull;
+	VBO_AppendWorldItem( shader, vi, &pointCasterIndexes );
+	return qtrue;
+}
+
+// Point casters, sun casters and receivers flush in separate passes.
+// Their tessellation fallbacks do not use the world index scratch.
+qboolean VBO_QueueCSMWorld( const shader_t *shader, int itemIndex, int *count, int *interiorCount, qboolean interior )
+{
+	const vbo_item_t *vi = VBO_WorldItem( shader, itemIndex );
+	const int capacity = world_vbo.ibo_size / sizeof( glIndex_t );
+	const int freeEnd = capacity - (interiorCount ? *interiorCount : 0);
+	if ( !vi || *count > freeEnd - vi->num_indexes ) {
+		return qfalse;
+	}
+	// Only receivers pass interiorCount. Keep homogeneous patches resident,
+	// and let the shared triangle filter handle mixed or two-sided ones.
+	if ( interiorCount && (vi->bakedFacing & BAKED_AWAY_FROM_SUN) ) {
+		return vi->bakedFacing == BAKED_AWAY_FROM_SUN ? qtrue : qfalse;
+	}
+	// Equal-depth multiplicative receivers. Grow the full filter from the
+	// start and the interior subset from the end of the same scratch array.
+	// Keep triangle order within each item and fall back before overlap.
+	if ( interior && interiorCount ) {
+		int first = freeEnd - vi->num_indexes;
+		VBO_AppendWorldItem( shader, vi, &first );
+		*interiorCount += vi->num_indexes;
+	} else {
+		VBO_AppendWorldItem( shader, vi, count );
+	}
+	return qtrue;
+}
+
+void VBO_DrawCSMWorld( int count, qboolean caster, qboolean tail )
+{
+	const int first = tail ? (int)(world_vbo.ibo_size / sizeof( glIndex_t )) - count : 0;
+	VBO_UnBind();
+	VBO_BindData();
+	qglVertexPointer( 3, GL_FLOAT, sizeof( tess.xyz[0] ), NULL );
+	if ( caster ) {
+		qglNormalPointer( GL_FLOAT, sizeof( tess.normal[0] ), (const GLvoid *)(intptr_t)world_vbo.worldNormalOffset );
+	}
+	GLX_CompatDrawElements( GL_TRIANGLES, count, GL_INDEX_TYPE,
+		world_vbo.soft_buffer + first, GLX_LEGACY_DELEGATION_VBO_SOFT, GLX_DRAW_VBO_SOFT );
+	VBO_UnBind();
+	qglVertexPointer( 3, GL_FLOAT, sizeof( tess.xyz[0] ), tess.xyz );
+	if ( caster ) {
+		qglNormalPointer( GL_FLOAT, sizeof( tess.normal[0] ), tess.normal );
+	}
+}
+#endif
+
 qboolean VBO_DrawDepthCasterItem( const shader_t *shader, int itemIndex )
 {
 	const vbo_t *vbo = &world_vbo;
@@ -1021,19 +1219,11 @@ qboolean VBO_DrawDepthCasterItem( const shader_t *shader, int itemIndex )
 		return qfalse;
 	}
 
-	if ( !depthCasterActive ) {
-		if ( curr_vertex_bind ) {
-			return qfalse; // unexpected binding owner; use the tess path
-		}
-		VBO_BindData();
-		VBO_BindIndex( qtrue );
-		GL_ClientState( 1, CLS_NONE );
-		GL_ClientState( 0, CLS_NORMAL_ARRAY );
-		depthCasterVertexOffset = -1;
-		depthCasterNormalOffset = -1;
-		depthCasterActive = qtrue;
+	if ( !VBO_BeginDepthCasterDraw() ) {
+		return qfalse;
 	}
 
+	VBO_BindIndex( qtrue );
 	if ( shader->vboOffset != depthCasterVertexOffset ) {
 		qglVertexPointer( 3, GL_FLOAT, 16, (const GLvoid *)(intptr_t)shader->vboOffset );
 		depthCasterVertexOffset = shader->vboOffset;
@@ -1057,6 +1247,9 @@ qboolean VBO_DrawDepthCasterItem( const shader_t *shader, int itemIndex )
 
 void VBO_FinishDepthCasterDraw( void )
 {
+#ifdef RENDERER_GLX
+	VBO_FlushPointCasters();
+#endif
 	if ( !depthCasterActive ) {
 		return;
 	}
@@ -1080,6 +1273,9 @@ static int surfSortFunc( const void *a, const void *b )
 
 static void initItem( vbo_item_t *item )
 {
+#ifdef RENDERER_GLX
+	item->bakedFacing = 0;
+#endif
 	item->num_vertexes = 0;
 	item->num_indexes = 0;
 
@@ -1196,6 +1392,14 @@ void R_BuildWorldVBO( msurface_t *surf, int surfCount )
 	vbo->vbo_buffer = ri.Hunk_AllocateTempMemory( vbo_size );
 	vbo->vbo_offset = 0;
 	vbo->vbo_size = vbo_size;
+#if defined( RENDERER_GLX ) && defined( USE_PMLIGHT )
+	// Keep the layout stable across live fast-path switches.
+	if ( numStaticVertexes > 0 ) {
+		vbo->worldNormalOffset = numStaticVertexes * sizeof( tess.xyz[0] );
+		vbo->worldLightOffset = vbo->worldNormalOffset + numStaticVertexes * sizeof( tess.normal[0] );
+		vbo->stageOffset = vbo->worldLightOffset + numStaticVertexes * sizeof( vec2_t );
+	}
+#endif
 
 	// index buffer
 	vbo->ibo_buffer = ri.Hunk_Alloc( ibo_size, h_low );	
@@ -1439,6 +1643,12 @@ __fail:
 void VBO_Cleanup( void )
 {
 	int i;
+#ifdef USE_PMLIGHT
+	depthCasterActive = qfalse;
+#ifdef RENDERER_GLX
+	pointCasterIndexes = 0;
+#endif
+#endif
 	if ( qglGenBuffersARB )
 	{
 		VBO_UnBind();
@@ -1560,6 +1770,9 @@ void VBO_ClearQueue( void )
 {
 	vbo_t *vbo = &world_vbo;
 	vbo->items_queue_count = 0;
+#if defined( RENDERER_GLX ) && defined( USE_PMLIGHT )
+	vbo->mergedLightIndexes = 0;
+#endif
 }
 
 
@@ -2058,6 +2271,76 @@ static void RB_IterateStagesVBO( const shaderCommands_t *input )
 
 
 #if defined( USE_PMLIGHT ) && defined( RENDERER_GLX )
+static const image_t *VBO_LitImage( const shader_t *shader )
+{
+	const shaderStage_t *stage;
+	const textureBundle_t *bundle;
+	if ( !shader->isStaticShader || shader->remappedShader || shader->sort != SS_OPAQUE ||
+		shader->polygonOffset || shader->numDeforms || shader->lightingStage < 0 ||
+		shader->lightingStage >= MAX_VBO_STAGES || (unsigned)shader->lightingBundle > 1 ) {
+		return NULL;
+	}
+	stage = shader->stages[shader->lightingStage];
+	if ( !stage || !( stage->tessFlags & ( shader->lightingBundle ? TESS_ST1 : TESS_ST0 ) ) ) {
+		return NULL;
+	}
+	bundle = &stage->bundle[shader->lightingBundle];
+	return bundle->isVideoMap || bundle->isScreenMap || bundle->numImageAnimations > 1 ? NULL : bundle->image[0];
+}
+
+// The active shader already passed GLX_LightingProgramEligible. For a fixed
+// light, no fog and opaque depth-equal blending only culling and image vary.
+// Commit a whole sort run or none of it. A rejected suffix in soft_buffer
+// is never submitted. Leave device-sized index runs on the original path.
+const litSurf_t *VBO_MergeLitRun( const shader_t *shader, const litSurf_t *first )
+{
+	vbo_t *vbo = &world_vbo;
+	const image_t *image;
+	const litSurf_t *s = first;
+	const int limit = MIN( MIN_IBO_RUN - 1, (int)( vbo->ibo_size / sizeof( glIndex_t ) ) );
+	int count = vbo->mergedLightIndexes;
+	int verts = count ? vbo->items_queue_vertexes : 0;
+	int items = count ? vbo->mergedLightItems : vbo->items_queue_count;
+	int i;
+	if ( !vbo->worldLightOffset || !vbo->items_queue_count || tess.shader->cullType != shader->cullType ||
+		r_debugSort->integer || r_showtris->integer || r_shownormals->integer ||
+		qlRendererCvars.debugShaderIndex->integer || qlRendererCvars.skipSmallBatches->integer ||
+		qlRendererCvars.skipLargeBatches->integer ) {
+		return NULL;
+	}
+	image = VBO_LitImage( shader );
+	if ( !image || image != VBO_LitImage( tess.shader ) ) {
+		return NULL;
+	}
+	if ( !count ) {
+		for ( i = 0; i < vbo->items_queue_count; ++i ) {
+			const vbo_item_t *vi = VBO_WorldItem( tess.shader, vbo->items_queue[i] );
+			if ( !vi || vi->num_indexes > limit - count ) {
+				return NULL;
+			}
+			VBO_AppendWorldItem( tess.shader, vi, &count );
+			verts += vi->num_vertexes;
+		}
+	}
+	for ( ;; s = s->next ) {
+		const vbo_item_t *vi = VBO_WorldItem( shader, VBO_WorldSurfaceItemIndex( s->surface ) );
+		if ( !vi || ( s->flags & LSF_SHADOW_CASTER_ONLY ) || vi->num_indexes > limit - count ) {
+			return NULL;
+		}
+		VBO_AppendWorldItem( shader, vi, &count );
+		verts += vi->num_vertexes;
+		items++;
+		if ( !s->next || s->next->sort != first->sort ) {
+			break;
+		}
+	}
+	vbo->mergedLightIndexes = count;
+	vbo->mergedLightItems = items;
+	vbo->items_queue_vertexes = verts;
+	backEnd.pc.c_litWorldMerged++;
+	return s;
+}
+
 qboolean RB_StageIteratorVBODlight( void )
 {
 	const shaderStage_t *pStage;
@@ -2093,18 +2376,34 @@ qboolean RB_StageIteratorVBODlight( void )
 	}
 	GL_State( stateBits );
 
-	VBO_PrepareQueues();
+	if ( world_vbo.mergedLightIndexes ) {
+		world_vbo.ibo_items_count = 0;
+		world_vbo.soft_buffer_indexes = world_vbo.mergedLightIndexes;
+		world_vbo.items_queue_indexes = world_vbo.mergedLightIndexes;
+		GLX_CompatRecordStaticWorldQueue( world_vbo.mergedLightItems, world_vbo.items_queue_vertexes,
+			world_vbo.items_queue_indexes, 0, 0, world_vbo.items_queue_indexes, 0 );
+	} else {
+		VBO_PrepareQueues();
+	}
 	VBO_BindData();
 
 	GL_ClientState( 1, CLS_NONE );
 	GL_ClientState( 0, CLS_TEXCOORD_ARRAY | CLS_NORMAL_ARRAY );
-	qglVertexPointer( 3, GL_FLOAT, 16, (const GLvoid *)(intptr_t)shader->vboOffset );
-	qglNormalPointer( GL_FLOAT, 16, (const GLvoid *)(intptr_t)shader->normalOffset );
-	qglTexCoordPointer( 2, GL_FLOAT, 0, (const GLvoid *)(intptr_t)pStage->tex_offset[texBundle] );
+	if ( world_vbo.mergedLightIndexes ) {
+		qglVertexPointer( 3, GL_FLOAT, 16, NULL );
+		qglNormalPointer( GL_FLOAT, 16, (const GLvoid *)(intptr_t)world_vbo.worldNormalOffset );
+		qglTexCoordPointer( 2, GL_FLOAT, 0, (const GLvoid *)(intptr_t)world_vbo.worldLightOffset );
+	} else {
+		qglVertexPointer( 3, GL_FLOAT, 16, (const GLvoid *)(intptr_t)shader->vboOffset );
+		qglNormalPointer( GL_FLOAT, 16, (const GLvoid *)(intptr_t)shader->normalOffset );
+		qglTexCoordPointer( 2, GL_FLOAT, 0, (const GLvoid *)(intptr_t)pStage->tex_offset[texBundle] );
+	}
 
 	GL_SelectTexture( 0 );
 	R_BindAnimatedImage( &pStage->bundle[ texBundle ] );
 
+	backEnd.pc.c_litWorldDraws += world_vbo.ibo_items_count + ( world_vbo.soft_buffer_indexes != 0 );
+	backEnd.pc.c_litWorldIndexes += world_vbo.items_queue_indexes;
 	VBO_RenderIndexes();
 
 	if ( shader->polygonOffset )

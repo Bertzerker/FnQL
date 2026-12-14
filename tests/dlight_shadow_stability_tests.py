@@ -44,6 +44,33 @@ class DlightShadowStabilityTests(unittest.TestCase):
                             radius * scale,
                         )
 
+    def test_point_caster_shell_preserves_jitter_bands_and_filter_margin(self):
+        source = read_text("code/renderercommon/tr_dlight_shadow_casters.h")
+        self.assertIn("R_PointCasterReach( dl->radius,", source)
+        self.assertIn("farPlane * ( 2.0f / 3.0f )", source)
+        self.assertIn("farPlane <= 64.0f || faceSize < 64", source)
+        self.assertIn("inner + inner * ( 6.0f / faceSize ) + 7.0f", source)
+        for size in (64, 128, 256, 512, 1024):
+            for scale in (0.1, 0.2, 0.25, 0.5, 1.0, 2.0):
+                for base in (200, 300):
+                    reaches = set()
+                    for value in range(base, base + 32):
+                        far = stable_projection_far(value, scale)
+                        radius = value * scale
+                        inner = far * 2 / 3
+                        reach = far
+                        if far > 64 and radius <= inner:
+                            reach = min(far, inner + inner * 6 / size + 7)
+                        # Two texels per axis on a 90 degree cube face,
+                        # plus the maximum caster normal offset.
+                        guard = radius * 4 * (2 ** 0.5) / size + 6
+                        self.assertGreaterEqual(reach, min(far, radius + guard))
+                        self.assertLessEqual(reach, far)
+                        reaches.add(reach)
+                    self.assertEqual(len(reaches), 1)
+                    if base == 300 and scale == 1:
+                        self.assertLess(reach, far)
+
     def test_shared_projection_helper_quantizes_before_dlight_scale(self):
         helper = read_text("code/renderercommon/tr_dlight_shadow.h")
 
@@ -393,6 +420,18 @@ class DlightShadowStabilityTests(unittest.TestCase):
                         "R_AddDlightShadowEntityCasterSurface",
                         model,
                     )
+                    # The backend may read the canonical caster list to queue
+                    # skinning. Only the canonical pass may create those entries.
+                    if filename == "tr_model_iqm.c" and renderer in ("code/renderervk", "code/renderer"):
+                        include = '#include "../renderercommon/tr_iqm_skin.h"'
+                        self.assertIn(include, model)
+                        model = model.replace(include, read_text("code/renderercommon/tr_iqm_skin.h"))
+                        before, prepare = model.split("void RB_PrepareIQMSkins(", 1)
+                        prepare, after = prepare.split("\n}", 1)
+                        self.assertIn("const litSurf_t *lit;", prepare)
+                        self.assertIn("lit->flags & LSF_SHADOW_CASTER_ONLY", prepare)
+                        self.assertNotIn("R_Add", prepare)
+                        model = before + after
                     self.assertNotIn(
                         "LSF_SHADOW_CASTER_ONLY",
                         model,

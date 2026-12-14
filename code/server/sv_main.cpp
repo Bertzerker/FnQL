@@ -1683,6 +1683,9 @@ void SV_Frame( int msec, int realMsec ) {
 
 	// send a heartbeat to the master if needed
 	SV_MasterHeartbeat(HEARTBEAT_FOR_MASTER);
+
+	// poll asynchronous pak manifest/mirror sync checks
+	SV_PakSync_Frame();
 }
 
 

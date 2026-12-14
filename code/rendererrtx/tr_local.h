@@ -53,6 +53,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../renderercommon/tr_global_fog.h"
 #include "../renderercommon/tr_liquid.h"
 #include "../renderercommon/tr_underwater.h"
+#include "../renderercommon/tr_vector.h"
 #include "tr_common.h"
 #include "iqm.h"
 
@@ -202,6 +203,10 @@ typedef struct {
 	vec3_t		shadowLightDir;	// normalized direction towards light
 #endif
 	qboolean	intShaderTime;
+	qboolean	hasVectorUV;
+	float		vectorUV[4];
+	int			vectorSize;
+	struct shader_s *vectorShader;
 } trRefEntity_t;
 
 
@@ -707,6 +712,7 @@ typedef struct image_s {
 	GLint		internalFormat;
 	int			TMU;				// only needed for voodoo2
 #endif
+	int			vectorAssetId;		// >= 0 when backed by a parsed SVG vector asset
 
 } image_t;
 

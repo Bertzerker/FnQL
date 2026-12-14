@@ -40,7 +40,8 @@ typedef struct {
 	int		facing;
 } edgeDef_t;
 
-#define	MAX_EDGE_DEFS	32
+#include "../renderercommon/tr_iqm_stencil.h"
+#include "../renderercommon/tr_stencil_volume.h"
 
 static	edgeDef_t	edgeDefs[SHADER_MAX_VERTEXES][MAX_EDGE_DEFS];
 static	int			numEdgeDefs[SHADER_MAX_VERTEXES];
@@ -572,30 +573,61 @@ static void R_CalcShadowEdges( void ) {
 					i = tess.numVertexes;
 					break;
 				}
-				tess.indexes[ tess.numIndexes + 0 ] = i;
-				tess.indexes[ tess.numIndexes + 1 ] = i + tess.numVertexes;
-				tess.indexes[ tess.numIndexes + 2 ] = i2;
-				tess.indexes[ tess.numIndexes + 3 ] = i2;
-				tess.indexes[ tess.numIndexes + 4 ] = i + tess.numVertexes;
-				tess.indexes[ tess.numIndexes + 5 ] = i2 + tess.numVertexes;
-				tess.numIndexes += 6;
+				R_EmitStencilSide( i, i2 );
 			}
 		}
 	}
 }
 
 #ifdef RENDERER_GLX
-static qboolean GLX_TryStreamDrawStencilShadowVolume( void )
+static qboolean GLX_SubmitStencilBuffer( unsigned int buffer, unsigned int xyzOffset,
+	unsigned int indexOffset, int stride, GLenum type )
 {
+	unsigned int oldArrayBuffer, oldElementArrayBuffer;
+	qboolean ok = qtrue;
+	oldArrayBuffer = GLX_CompatBindStreamArrayBuffer( buffer );
+	oldElementArrayBuffer = GLX_CompatBindStreamElementArrayBuffer( buffer );
+
+	GL_ClientState( 1, CLS_NONE );
+	GL_ClientState( 0, CLS_NONE );
+	qglVertexPointer( 3, GL_FLOAT, stride, (const GLvoid *)(intptr_t)xyzOffset );
+
+	GL_Cull( CT_BACK_SIDED );
+	qglStencilOp( GL_KEEP, GL_KEEP, GL_INCR );
+	if ( !GLX_CompatDrawElementsClassified( GL_TRIANGLES, tess.numIndexes, type,
+		(const GLvoid *)(intptr_t)indexOffset,
+		GLX_LEGACY_DELEGATION_NONE, GLX_DRAW_STREAM_GENERIC, GLX_STAGE_SHADOW_PASS,
+		GLX_DYNAMIC_CATEGORY_MASK_SPECIAL ) ) {
+		ok = qfalse;
+	}
+
+	GL_Cull( CT_FRONT_SIDED );
+	qglStencilOp( GL_KEEP, GL_KEEP, GL_DECR );
+	if ( !GLX_CompatDrawElementsClassified( GL_TRIANGLES, tess.numIndexes, type,
+		(const GLvoid *)(intptr_t)indexOffset,
+		GLX_LEGACY_DELEGATION_NONE, GLX_DRAW_STREAM_GENERIC, GLX_STAGE_SHADOW_PASS,
+		GLX_DYNAMIC_CATEGORY_MASK_SPECIAL ) ) {
+		ok = qfalse;
+	}
+
+	GLX_CompatRestoreStreamElementArrayBuffer( oldElementArrayBuffer );
+	GLX_CompatRestoreStreamArrayBuffer( 0 );
+	GL_ClientState( 1, CLS_NONE );
+	GL_ClientState( 0, CLS_NONE );
+	qglVertexPointer( 3, GL_FLOAT, sizeof( tess.xyz[0] ), tess.xyz );
+	GLX_CompatRestoreStreamArrayBuffer( oldArrayBuffer );
+	return ok;
+}
+
+static qboolean GLX_TryStreamDrawStencilShadowVolume( int numVertexes, const void *xyz, int stride,
+	const void *indexes, GLenum type )
+{
+	const int xyzBytes = numVertexes * stride;
+	const int indexBytes = tess.numIndexes * (int)( type == GL_UNSIGNED_SHORT ? sizeof( GLushort ) : sizeof( glIndex_t ) );
 	glxStreamReservation_t reservation;
 	qboolean ok = qtrue;
-	int numVertexes;
-	int xyzBytes;
-	int indexBytes;
 	int indexOffset;
 	int totalBytes;
-	unsigned int oldArrayBuffer = 0;
-	unsigned int oldElementArrayBuffer = 0;
 
 	if ( !GLX_CompatStreamDrawShadowsEnabled() ) {
 		return qfalse;
@@ -609,9 +641,6 @@ static qboolean GLX_TryStreamDrawStencilShadowVolume( void )
 		return qfalse;
 	}
 
-	numVertexes = tess.numVertexes * 2;
-	xyzBytes = numVertexes * (int)sizeof( tess.xyz[0] );
-	indexBytes = tess.numIndexes * (int)sizeof( tess.indexes[0] );
 	indexOffset = GLX_CompatAlignInt( xyzBytes, 16 );
 	totalBytes = GLX_CompatAlignInt( indexOffset + indexBytes, 64 );
 
@@ -622,10 +651,10 @@ static qboolean GLX_TryStreamDrawStencilShadowVolume( void )
 		return qfalse;
 	}
 
-	if ( !GLX_CompatStreamUploadAt( &reservation, 0, tess.xyz, xyzBytes ) ) {
+	if ( !GLX_CompatStreamUploadAt( &reservation, 0, xyz, xyzBytes ) ) {
 		ok = qfalse;
 	}
-	if ( ok && !GLX_CompatStreamUploadAt( &reservation, indexOffset, tess.indexes, indexBytes ) ) {
+	if ( ok && !GLX_CompatStreamUploadAt( &reservation, indexOffset, indexes, indexBytes ) ) {
 		ok = qfalse;
 	}
 	GLX_CompatStreamCommit( &reservation );
@@ -637,42 +666,81 @@ static qboolean GLX_TryStreamDrawStencilShadowVolume( void )
 		return qfalse;
 	}
 
-	oldArrayBuffer = GLX_CompatBindStreamArrayBuffer( reservation.buffer );
-	oldElementArrayBuffer = GLX_CompatBindStreamElementArrayBuffer( reservation.buffer );
-
-	GL_ClientState( 1, CLS_NONE );
-	GL_ClientState( 0, CLS_NONE );
-	qglVertexPointer( 3, GL_FLOAT, sizeof( tess.xyz[0] ), (const GLvoid *)(intptr_t)( reservation.offset ) );
-
-	GL_Cull( CT_BACK_SIDED );
-	qglStencilOp( GL_KEEP, GL_KEEP, GL_INCR );
-	if ( !GLX_CompatDrawElementsClassified( GL_TRIANGLES, tess.numIndexes, GL_INDEX_TYPE,
-		(const GLvoid *)(intptr_t)( reservation.offset + indexOffset ),
-		GLX_LEGACY_DELEGATION_NONE, GLX_DRAW_STREAM_GENERIC, GLX_STAGE_SHADOW_PASS,
-		GLX_DYNAMIC_CATEGORY_MASK_SPECIAL ) ) {
-		ok = qfalse;
-	}
-
-	GL_Cull( CT_FRONT_SIDED );
-	qglStencilOp( GL_KEEP, GL_KEEP, GL_DECR );
-	if ( !GLX_CompatDrawElementsClassified( GL_TRIANGLES, tess.numIndexes, GL_INDEX_TYPE,
-		(const GLvoid *)(intptr_t)( reservation.offset + indexOffset ),
-		GLX_LEGACY_DELEGATION_NONE, GLX_DRAW_STREAM_GENERIC, GLX_STAGE_SHADOW_PASS,
-		GLX_DYNAMIC_CATEGORY_MASK_SPECIAL ) ) {
-		ok = qfalse;
-	}
-
-	GLX_CompatRestoreStreamElementArrayBuffer( oldElementArrayBuffer );
-	GLX_CompatRestoreStreamArrayBuffer( 0 );
-	GL_ClientState( 1, CLS_NONE );
-	GL_ClientState( 0, CLS_NONE );
-	qglVertexPointer( 3, GL_FLOAT, sizeof( tess.xyz[0] ), tess.xyz );
-	GLX_CompatRestoreStreamArrayBuffer( oldArrayBuffer );
-
+	if ( rb_stencilProfile ) rb_stencilProfile->uploadBytes += xyzBytes + indexBytes;
+	ok = GLX_SubmitStencilBuffer( reservation.buffer, reservation.offset, reservation.offset + indexOffset, stride, type );
 	GLX_CompatRecordStreamDrawResult( numVertexes, tess.numIndexes,
 		totalBytes, indexBytes, 0, qfalse, qfalse, qfalse, GLX_STAGE_SHADOW_PASS,
 		GLX_DYNAMIC_CATEGORY_MASK_SPECIAL, ok );
 	return ok;
+}
+
+// Both windings consume the same positions and indices. The fourth float is
+// unused by glVertexPointer(3), and the side generator emits local indices.
+static qboolean GLX_TryStencilVolume( void )
+{
+	static vec3_t xyz[ARRAY_LEN( tess.xyz )];
+	static GLushort indexes[ARRAY_LEN( tess.indexes )];
+	const int count = 2 * tess.numVertexes;
+	const int mode = R_StencilTransferMode();
+	qboolean buffered = qfalse;
+	int i;
+
+	if ( !( mode & STENCIL_COMPACT ) || count <= 0 || count > 65535 ) {
+		buffered = GLX_TryStreamDrawStencilShadowVolume( count, tess.xyz, sizeof( tess.xyz[0] ), tess.indexes, GL_INDEX_TYPE );
+		if ( rb_stencilProfile ) {
+			rb_stencilProfile->xyzBytes += count * sizeof( tess.xyz[0] );
+			rb_stencilProfile->indexBytes += tess.numIndexes * sizeof( tess.indexes[0] );
+			rb_stencilProfile->streamed += buffered;
+		}
+		return buffered;
+	}
+	for ( i = 0; i < count; ++i ) {
+		VectorCopy( tess.xyz[i], xyz[i] );
+	}
+
+	// Honor the explicit diagnostic stream mode. Otherwise optionally reuse
+	// the unmapped IQM buffers, which check the complete packed index list
+	// and vertex bytes on every lookup, even for an unchanged model pose.
+	if ( ( mode & STENCIL_IQM_BUFFER ) && qglBindBufferARB && !GLX_CompatStreamDrawEnabled() ) {
+		glxIQMRanges_t draw = { 0 };
+		draw.auxiliary = qtrue;
+		draw.attr[0] = xyz;
+		draw.bytes[0] = count * sizeof( xyz[0] );
+		draw.indexes = tess.indexes;
+		draw.count = tess.numIndexes;
+		if ( GLX_CompatIQMRanges( &draw ) ) {
+			buffered = GLX_SubmitStencilBuffer( draw.buffer, draw.offset[0], draw.offset[3], sizeof( xyz[0] ), GL_UNSIGNED_SHORT );
+		}
+		if ( rb_stencilProfile ) rb_stencilProfile->uploadBytes += draw.uploadedBytes;
+	}
+	if ( !buffered ) {
+		for ( i = 0; i < tess.numIndexes; ++i ) {
+			indexes[i] = (GLushort)tess.indexes[i];
+		}
+		buffered = GLX_TryStreamDrawStencilShadowVolume( count, xyz, sizeof( xyz[0] ), indexes, GL_UNSIGNED_SHORT );
+	}
+	if ( rb_stencilProfile ) {
+		rb_stencilProfile->xyzBytes += count * sizeof( xyz[0] );
+		rb_stencilProfile->indexBytes += tess.numIndexes * sizeof( indexes[0] );
+		rb_stencilProfile->compact++;
+		rb_stencilProfile->streamed += buffered;
+	}
+	if ( !buffered ) {
+		// Client arrays remain available when the buffer is full or disabled.
+		qglVertexPointer( 3, GL_FLOAT, sizeof( xyz[0] ), xyz );
+		if ( qglLockArraysEXT ) qglLockArraysEXT( 0, count );
+		GL_Cull( CT_BACK_SIDED );
+		qglStencilOp( GL_KEEP, GL_KEEP, GL_INCR );
+		GLX_CompatDrawElements( GL_TRIANGLES, tess.numIndexes, GL_UNSIGNED_SHORT, indexes,
+			GLX_LEGACY_DELEGATION_GENERIC, GLX_DRAW_GENERIC );
+		GL_Cull( CT_FRONT_SIDED );
+		qglStencilOp( GL_KEEP, GL_KEEP, GL_DECR );
+		GLX_CompatDrawElements( GL_TRIANGLES, tess.numIndexes, GL_UNSIGNED_SHORT, indexes,
+			GLX_LEGACY_DELEGATION_GENERIC, GLX_DRAW_GENERIC );
+		if ( qglUnlockArraysEXT ) qglUnlockArraysEXT();
+		qglVertexPointer( 3, GL_FLOAT, sizeof( tess.xyz[0] ), tess.xyz );
+	}
+	return qtrue;
 }
 #endif
 
@@ -690,6 +758,7 @@ triangleFromEdge[ v1 ][ v2 ]
 =================
 */
 void RB_ShadowTessEnd( void ) {
+	qboolean cachedEdges;
 	int		i;
 	int		numTris;
 	vec3_t	lightDir;
@@ -697,6 +766,7 @@ void RB_ShadowTessEnd( void ) {
 	qboolean glxStreamedDraw = qfalse;
 
 	if ( glConfig.stencilBits < 4 ) {
+		tess.numIndexes = 0;
 		return;
 	}
 
@@ -713,13 +783,20 @@ void RB_ShadowTessEnd( void ) {
 		VectorScale( lightDir, s, lightDir );
 	}
 
-	// project vertexes away from light direction
-	for ( i = 0; i < tess.numVertexes; i++ ) {
-		VectorMA( tess.xyz[i], -512, lightDir, tess.xyz[i+tess.numVertexes] );
+	// Determine the silhouette before extruding its referenced vertices.
+	cachedEdges = R_UseIQMStencilEdges();
+#if defined(_WIN64) && defined(USE_PMLIGHT) && ( defined(RENDERER_GLX) || defined(USE_VULKAN) )
+	if ( cachedEdges && r_stencilEdges->integer >= 2 && RB_EmitPreparedIQMSides( lightDir ) ) {
+		if ( rb_stencilProfile ) {
+			rb_stencilProfile->edgeHits++;
+			rb_stencilProfile->sideHits++;
+		}
+		goto sidesReady;
 	}
-
-	// decide which triangles face the light
-	Com_Memset( numEdgeDefs, 0, tess.numVertexes * sizeof( numEdgeDefs[0] ) );
+#endif
+	if ( !cachedEdges ) {
+		Com_Memset( numEdgeDefs, 0, tess.numVertexes * sizeof( numEdgeDefs[0] ) );
+	}
 
 	numTris = tess.numIndexes / 3;
 	for ( i = 0 ; i < numTris ; i++ ) {
@@ -747,13 +824,28 @@ void RB_ShadowTessEnd( void ) {
 			facing[ i ] = 0;
 		}
 
-		// create the edges
-		R_AddEdgeDef( i1, i2, facing[ i ] );
-		R_AddEdgeDef( i2, i3, facing[ i ] );
-		R_AddEdgeDef( i3, i1, facing[ i ] );
+		if ( !cachedEdges ) {
+			R_AddEdgeDef( i1, i2, facing[ i ] );
+			R_AddEdgeDef( i2, i3, facing[ i ] );
+			R_AddEdgeDef( i3, i1, facing[ i ] );
+		}
 	}
 
-	R_CalcShadowEdges();
+	if ( cachedEdges ) {
+		if ( rb_stencilProfile ) {
+			rb_stencilProfile->edgeHits++;
+		}
+		R_CalcIQMStencilEdges( facing );
+	} else {
+		R_CalcShadowEdges();
+	}
+#if defined(_WIN64) && defined(USE_PMLIGHT) && ( defined(RENDERER_GLX) || defined(USE_VULKAN) )
+sidesReady:
+#endif
+	RB_ProjectStencilVolume( lightDir );
+	if ( !tess.numIndexes ) {
+		return;
+	}
 
 	GL_ClientState( 1, CLS_NONE );
 	GL_ClientState( 0, CLS_NONE );
@@ -775,7 +867,7 @@ void RB_ShadowTessEnd( void ) {
 	qglStencilFunc( GL_ALWAYS, 1, 255 );
 
 #ifdef RENDERER_GLX
-	glxStreamedDraw = GLX_TryStreamDrawStencilShadowVolume();
+	glxStreamedDraw = GLX_TryStencilVolume();
 #endif
 	if ( !glxStreamedDraw ) {
 		if ( qglLockArraysEXT )
@@ -795,6 +887,8 @@ void RB_ShadowTessEnd( void ) {
 			qglUnlockArraysEXT();
 	}
 
+	// Keep subsequent scene draws from changing the accumulated shadow mask.
+	qglDisable( GL_STENCIL_TEST );
 	// re-enable writing to the color buffer
 	GL_ColorMask( rgba[0], rgba[1], rgba[2], rgba[3] );
 
@@ -841,6 +935,7 @@ void RB_ShadowFinish( void ) {
 
 	qglEnable( GL_STENCIL_TEST );
 	qglStencilFunc( GL_NOTEQUAL, 0, 255 );
+	qglStencilOp( GL_KEEP, GL_KEEP, GL_KEEP );
 
 	qglDisable( GL_CLIP_PLANE0 );
 	GL_Cull( CT_TWO_SIDED );

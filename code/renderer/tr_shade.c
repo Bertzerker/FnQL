@@ -22,6 +22,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // tr_shade.c
 
 #include "tr_local.h"
+#include "../renderercommon/tr_baked_lighting.h"
 #include "tr_glx_compat.h"
 
 #ifndef GL_COMBINE
@@ -33,6 +34,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #define GL_PRIMARY_COLOR 0x8577
 #define GL_OPERAND0_RGB 0x8590
 #define GL_OPERAND0_ALPHA 0x8598
+#endif
+
+#ifdef USE_PMLIGHT
+#include "../renderercommon/tr_shadow_bindings.h"
 #endif
 
 /*
@@ -91,6 +96,226 @@ static qboolean GLX_StreamDrawStageMaterialAllowed( const shaderStage_t *pStage,
 		GLX_CompatMaterialCombineForGLEnv( multitextureEnv ), qfalse );
 }
 
+static qboolean GLX_IQMBatch( void )
+{
+	return qglBindBufferARB && tess.numVertexes > 0 && tess.numVertexes == tess.iqmVertexes &&
+		tess.shader && !tess.shader->numDeforms;
+}
+
+#ifdef USE_PMLIGHT
+// The depth programs only need the model-space arrays on a cache miss.
+// Keep a contiguous prefix in tess.iqmOrder until the complete ordered
+// batch is known. Sun depth also needs a measured box for dirty rectangles.
+static int rb_deferredCasters;
+static unsigned int rb_skippedCasterDraws, rb_skippedCasterBytes;
+
+qboolean RB_DeferIQMCaster( void )
+{
+	static unsigned int checkedPass;
+	static qboolean allow;
+	if ( !rb_shadowBindingActive || tess.csmShadowPass || tess.dlightPass ||
+		( tess.csmCasterPass && !ARB_CSMCasterAvailable() ) ||
+		tess.iqmSections != rb_deferredCasters || tess.iqmSections >= ARRAY_LEN( tess.iqmOrder ) ||
+		tess.numVertexes != tess.iqmVertexes || tess.numIndexes != tess.iqmIndexes ||
+		tess.shader != tr.defaultShader || tess.shader->numDeforms || tess.vboIndex ||
+		tess.shader->optimalStageIteratorFunc != RB_StageIteratorGeneric ) {
+		return qfalse;
+	}
+	if ( checkedPass != rb_shadowPass ) {
+		checkedPass = rb_shadowPass;
+		// Diagnostic stream uploads and debug overlays consume the CPU arrays.
+		allow = r_glxLightShadowFastPath->integer && qglBindBufferARB && !r_celShading->integer &&
+			!r_showtris->integer && !r_shownormals->integer && !qlRendererCvars.debugShaderIndex->integer &&
+			!GLX_CompatStreamDrawEnabled() && GLX_CompatIQMRanges( NULL ) &&
+			!ri.Cvar_VariableIntegerValue( "r_glxStreamTess" );
+	}
+	if ( allow ) {
+		rb_deferredCasters++;
+	}
+	return allow;
+}
+
+static void RB_ExpandDeferredCasters( void )
+{
+	int i, vertex = 0, index = 0;
+	for ( i = 0; i < rb_deferredCasters; ++i ) {
+		const srfIQModel_t *surf = tess.iqmOrder[i];
+		RB_ExpandIQMSurface( surf, vertex, index );
+		vertex += surf->num_vertexes;
+		index += surf->num_triangles * 3;
+	}
+	rb_deferredCasters = 0;
+}
+
+static void RB_FinishCasterReplay( void )
+{
+	if ( rb_deferredCasters && r_speeds->integer == 7 ) {
+		rb_skippedCasterDraws++;
+		rb_skippedCasterBytes += tess.numVertexes * ( 2 * sizeof( vec4_t ) +
+			( tess.csmCasterPass ? 0 : sizeof( vec2_t ) + sizeof( color4ub_t ) ) ) +
+			tess.numIndexes * sizeof( glIndex_t );
+	}
+	rb_deferredCasters = 0;
+}
+
+static void GLX_CountIQMDraw( qboolean layered )
+{
+	const int posed = tess.iqmSections > 0 && tess.iqmOrder[0]->data->num_poses > 0;
+	backEnd.pc.c_iqmGLDraws++;
+	backEnd.pc.c_iqmPosedDraws += posed;
+	if ( layered ) {
+		backEnd.pc.c_iqmLayerDraws++;
+		backEnd.pc.c_iqmPosedLayers += posed;
+	}
+}
+#endif
+
+// This path shares the IQM buffer ring, never the pose or shadow bindings.
+// The eligibility check also runs before stage UVs have been computed.
+static qboolean GLX_BufferClientBatch( void )
+{
+	if ( !backEnd.glxBufferClientArrays || backEnd.projection2D || tess.vboIndex ||
+		tess.iqmVertexes || !tess.shader || tess.numVertexes <= 0 || tess.numIndexes <= 0 ||
+		!qglBindBufferARB ) {
+		return qfalse;
+	}
+#ifdef USE_PMLIGHT
+	if ( tess.dlightPass || tess.csmShadowPass || tess.csmCasterPass ||
+		( backEnd.viewParms.passFlags & VPF_DLIGHT_SHADOW ) ) {
+		return qfalse;
+	}
+#endif
+	return qtrue;
+}
+
+// Each array range comes from the final submitted bytes, including texmods,
+// colors, shadow bias and any light-specific index selection. Keep the same
+// programs and restore the CPU pointers before a subsequent compatibility draw.
+static qboolean GLX_DrawBufferedArrays( int arrays, int count, const glIndex_t *indexes,
+	int materialFlags, unsigned int lightMask, const void *uv, qboolean auxiliary )
+{
+	glxIQMRanges_t draw = { 0 };
+	unsigned int oldArray, oldElements, category;
+	qboolean ok;
+	draw.auxiliary = auxiliary;
+	draw.attr[0] = tess.xyz;
+	draw.bytes[0] = sizeof( tess.xyz[0] ) * tess.numVertexes;
+	if ( arrays & CLS_COLOR_ARRAY ) {
+		draw.attr[1] = tess.svars.colors[0].rgba;
+		draw.bytes[1] = sizeof( tess.svars.colors[0] ) * tess.numVertexes;
+	} else if ( arrays & CLS_NORMAL_ARRAY ) {
+		draw.attr[1] = tess.normal;
+		draw.bytes[1] = sizeof( tess.normal[0] ) * tess.numVertexes;
+	}
+	if ( arrays & CLS_TEXCOORD_ARRAY ) {
+		draw.attr[2] = uv;
+		draw.bytes[2] = sizeof( vec2_t ) * tess.numVertexes;
+	}
+	draw.indexes = indexes;
+	draw.count = count;
+#ifdef USE_PMLIGHT
+	if ( arrays == CLS_NORMAL_ARRAY && (backEnd.viewParms.passFlags & VPF_DLIGHT_SHADOW) &&
+		indexes == tess.indexes && count == tess.numIndexes ) {
+		shadowBinding_t *entry = RB_ShadowBinding();
+		if ( entry && entry->buffer ) {
+			draw.buffer = entry->buffer;
+			Com_Memcpy( draw.offset, entry->offset, sizeof( draw.offset ) );
+			backEnd.pc.c_shadowBindingHits++;
+		} else {
+			if ( rb_deferredCasters ) {
+				RB_ExpandDeferredCasters();
+			}
+			if ( !GLX_CompatIQMRanges( &draw ) ) {
+				return qfalse;
+			}
+			if ( entry ) {
+				entry->buffer = draw.buffer;
+				Com_Memcpy( entry->offset, draw.offset, sizeof( draw.offset ) );
+			}
+		}
+	} else
+#endif
+	if ( !GLX_CompatIQMRanges( &draw ) ) {
+		return qfalse;
+	}
+	category = GLX_CompatDynamicCategoryMaskForTess( &tess, materialFlags );
+	oldArray = GLX_CompatBindStreamArrayBuffer( draw.buffer );
+	oldElements = GLX_CompatBindStreamElementArrayBuffer( draw.buffer );
+	GL_ClientState( 1, CLS_NONE );
+	GL_ClientState( 0, arrays );
+	qglVertexPointer( 3, GL_FLOAT, sizeof( tess.xyz[0] ), (const GLvoid *)(intptr_t)draw.offset[0] );
+	if ( arrays & CLS_COLOR_ARRAY ) {
+		qglColorPointer( 4, GL_UNSIGNED_BYTE, 0, (const GLvoid *)(intptr_t)draw.offset[1] );
+	} else if ( arrays & CLS_NORMAL_ARRAY ) {
+		qglNormalPointer( GL_FLOAT, sizeof( tess.normal[0] ), (const GLvoid *)(intptr_t)draw.offset[1] );
+	}
+	if ( arrays & CLS_TEXCOORD_ARRAY ) {
+		qglTexCoordPointer( 2, GL_FLOAT, 0, (const GLvoid *)(intptr_t)draw.offset[2] );
+	}
+	if ( arrays == ( CLS_NORMAL_ARRAY | CLS_TEXCOORD_ARRAY ) ) {
+		ok = GLX_CompatDrawElementsClassifiedProjectedDlights( GL_TRIANGLES, count,
+			GL_UNSIGNED_SHORT, (const GLvoid *)(intptr_t)draw.offset[3], GLX_LEGACY_DELEGATION_NONE,
+			GLX_DRAW_STREAM_GENERIC, materialFlags, category, lightMask );
+	} else {
+		ok = GLX_CompatDrawElementsClassified( GL_TRIANGLES, count, GL_UNSIGNED_SHORT,
+			(const GLvoid *)(intptr_t)draw.offset[3], GLX_LEGACY_DELEGATION_NONE,
+			GLX_DRAW_STREAM_GENERIC, materialFlags, category );
+	}
+#ifdef USE_PMLIGHT
+	// Range lookups exclude draws that reused a shadow binding. Count submissions here.
+	if ( ok && !auxiliary && r_speeds->integer == 7 ) {
+		GLX_CountIQMDraw( arrays == ( CLS_TEXCOORD_ARRAY | CLS_COLOR_ARRAY ) && tess.numPasses == 4 );
+	}
+#endif
+	GLX_CompatRestoreStreamElementArrayBuffer( oldElements );
+	GLX_CompatRestoreStreamArrayBuffer( 0 );
+	qglVertexPointer( 3, GL_FLOAT, sizeof( tess.xyz[0] ), draw.attr[0] );
+	if ( arrays & CLS_COLOR_ARRAY ) {
+		qglColorPointer( 4, GL_UNSIGNED_BYTE, 0, draw.attr[1] );
+	} else if ( arrays & CLS_NORMAL_ARRAY ) {
+		qglNormalPointer( GL_FLOAT, sizeof( tess.normal[0] ), draw.attr[1] );
+	}
+	if ( arrays & CLS_TEXCOORD_ARRAY ) {
+		qglTexCoordPointer( 2, GL_FLOAT, 0, draw.attr[2] );
+	}
+	GLX_CompatRestoreStreamArrayBuffer( oldArray );
+#if defined( USE_VBO ) && !defined( NDEBUG )
+	if ( !oldArray && !oldElements ) {
+		VBO_AssertClientArrays( "IQM restore" );
+	}
+#endif
+	return ok;
+}
+
+qboolean GLX_DrawIQM( int arrays, int count, const glIndex_t *indexes, int materialFlags, unsigned int lightMask )
+{
+	const qboolean drawn = GLX_IQMBatch() && !GLX_CompatStreamDrawEnabled() &&
+		GLX_DrawBufferedArrays( arrays, count, indexes, materialFlags, lightMask, tess.svars.texcoordPtr[0], qfalse );
+#ifdef USE_PMLIGHT
+	// The sun caster program can fall back to client arrays immediately.
+	if ( !drawn && rb_deferredCasters ) RB_ExpandDeferredCasters();
+#endif
+	return drawn;
+}
+
+static qboolean GLX_BufferColorStage( const void *uv, int materialFlags, qboolean fog )
+{
+	if ( !uv || !GLX_DrawBufferedArrays( CLS_TEXCOORD_ARRAY | CLS_COLOR_ARRAY,
+		tess.numIndexes, tess.indexes, materialFlags, 0, uv, qtrue ) ) {
+		return qfalse;
+	}
+#ifdef USE_PMLIGHT
+	if ( r_speeds->integer == 7 ) {
+		if ( fog ) {
+			backEnd.pc.c_bufferedFog++;
+		} else {
+			backEnd.pc.c_bufferedStages++;
+		}
+	}
+#endif
+	return qtrue;
+}
+
 static qboolean GLX_TryStreamDrawStage( const shaderCommands_t *input, const shaderStage_t *pStage, qboolean multitexture, GLint multitextureEnv )
 {
 	glxStreamReservation_t reservation;
@@ -112,7 +337,14 @@ static qboolean GLX_TryStreamDrawStage( const shaderCommands_t *input, const sha
 	unsigned int oldElementArrayBuffer = 0;
 
 	if ( !GLX_CompatStreamDrawEnabled() ) {
-		return qfalse;
+		if ( multitexture || !pStage || pStage->depthFragment ) {
+			return qfalse;
+		}
+		if ( GLX_BufferClientBatch() ) {
+			return GLX_BufferColorStage( input->svars.texcoordPtr[0], GLX_CompatMaterialStageFlags( pStage ), qfalse );
+		}
+		return GLX_DrawIQM( CLS_TEXCOORD_ARRAY | CLS_COLOR_ARRAY, input->numIndexes, input->indexes,
+			GLX_CompatMaterialStageFlags( pStage ), 0 );
 	}
 	if ( !qglBindBufferARB ) {
 		GLX_CompatRecordStreamDrawSkip( GLX_STREAM_SKIP_NO_BIND_BUFFER );
@@ -300,7 +532,11 @@ static qboolean GLX_TryStreamDrawFogPass( const shaderCommands_t *input )
 	unsigned int oldElementArrayBuffer = 0;
 
 	if ( !GLX_CompatStreamDrawEnabled() ) {
-		return qfalse;
+		// RB_CalcFogTexCoords writes a separate array. The stage pointer can
+		// still point at base UVs or at the preceding material's texmods.
+		return backEnd.glxBufferClientArrays && !backEnd.projection2D && input == &tess &&
+			( GLX_IQMBatch() || GLX_BufferClientBatch() ) &&
+			GLX_BufferColorStage( input->svars.texcoords[0], 0, qtrue );
 	}
 	if ( !GLX_CompatStreamDrawFogEnabled() ) {
 		GLX_CompatRecordStreamDrawSkip( GLX_STREAM_SKIP_FOG );
@@ -851,6 +1087,22 @@ void RB_BeginSurface( shader_t *shader, int fogNum ) {
 	tess.needsST2 = state->needsST2;
 #endif
 
+#ifdef RENDERER_GLX
+	tess.iqmVertexes = 0;
+	tess.iqmIndexes = tess.iqmSections = 0;
+#ifdef USE_PMLIGHT
+	rb_deferredCasters = 0;
+	if ( rb_skippedCasterDraws && !rb_shadowBindingActive ) {
+		ri.Printf( PRINT_ALL, "glx: IQM depth replay draws %u avoided CPU bytes %u\n",
+			rb_skippedCasterDraws, rb_skippedCasterBytes );
+		rb_skippedCasterDraws = rb_skippedCasterBytes = 0;
+	}
+	// Entity batching uses the original shader. Do not lose that restriction
+	// when tess.shader is replaced by the target of a shader remap.
+	tess.iqmOutfitBlocked = state->numUnfoggedPasses != 4 || shader != state ||
+		r_lightmap->integer || GLX_CompatStreamDrawEnabled() || !GLX_CompatIQMRanges( NULL );
+#endif
+#endif
 	tess.numIndexes = 0;
 	tess.numVertexes = 0;
 	tess.shader = state;
@@ -872,6 +1124,8 @@ void RB_BeginSurface( shader_t *shader, int fogNum ) {
 }
 
 #ifdef USE_PMLIGHT
+#include "../renderercommon/tr_shadow_bias_simd.h"
+
 static void RB_ApplyDlightShadowCasterNormalBias( void )
 {
 	float normalBias;
@@ -891,7 +1145,14 @@ static void RB_ApplyDlightShadowCasterNormalBias( void )
 		return;
 	}
 
-	for ( i = 0; i < tess.numVertexes; i++ ) {
+	i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+	if ( !tess.csmCasterPass ) {
+		i = RB_ApplyShadowBias4( normalBias, tess.numVertexes, tess.xyz, tess.normal,
+			backEnd.or.axis, backEnd.or.origin, backEnd.viewParms.or.origin );
+	}
+#endif
+	for ( ; i < tess.numVertexes; i++ ) {
 		vec3_t world;
 		vec3_t normalWorld;
 		vec3_t lightToVertex;
@@ -1734,15 +1995,86 @@ void R_ComputeTexCoords( const int b, const textureBundle_t *bundle ) {
 }
 
 
+#if defined( RENDERER_GLX ) && defined( USE_PMLIGHT )
+// The four layers share positions, UVs and indices. Bind them once and supply
+// the uniform per-stage color directly. Return the first stage still pending
+// so a failed submission never replays a blend that was already drawn.
+static int GLX_DrawIQMOutfit( const shaderCommands_t *input )
+{
+	glxIQMRanges_t draw = { 0 };
+	unsigned int oldArray, oldElements;
+	int i;
+
+	if ( !r_glxIQMGroup->integer || !r_glxIQMDrawBatch->integer ||
+		!GLX_IQMBatch() || !backEnd.currentEntity || input->numIndexes != input->iqmIndexes ||
+		!RB_IQMOutfitLayers() ) {
+		return 0;
+	}
+	draw.attr[0] = input->xyz;
+	draw.bytes[0] = sizeof( input->xyz[0] ) * input->numVertexes;
+	draw.attr[2] = input->texCoords[0];
+	draw.bytes[2] = sizeof( vec2_t ) * input->numVertexes;
+	draw.indexes = input->indexes;
+	draw.count = input->numIndexes;
+	if ( !GLX_CompatIQMRanges( &draw ) ) {
+		return 0;
+	}
+
+	oldArray = GLX_CompatBindStreamArrayBuffer( draw.buffer );
+	oldElements = GLX_CompatBindStreamElementArrayBuffer( draw.buffer );
+	GL_ClientState( 1, CLS_NONE );
+	GL_ClientState( 0, CLS_TEXCOORD_ARRAY );
+	qglVertexPointer( 3, GL_FLOAT, sizeof( input->xyz[0] ), (const GLvoid *)(intptr_t)draw.offset[0] );
+	qglTexCoordPointer( 2, GL_FLOAT, 0, (const GLvoid *)(intptr_t)draw.offset[2] );
+	for ( i = 0; i < 4; ++i ) {
+		const shaderStage_t *stage = input->xstages[i];
+		const int flags = GLX_CompatMaterialStageFlags( stage );
+		const unsigned int category = GLX_CompatDynamicCategoryMaskForTess( input, flags );
+		const byte *rgb = backEnd.currentEntity->e.shader.rgba;
+		const float light = tr.identityLightByte / 255.0f;
+		const float alpha = stage->alphaGen == AGEN_CONST ? stage->constantColor.rgba[3] / 255.0f : 1.0f;
+
+		if ( stage->rgbGen == CGEN_ENTITY ) {
+			qglColor4f( rgb[0] / 255.0f, rgb[1] / 255.0f, rgb[2] / 255.0f, alpha );
+		} else {
+			qglColor4f( light, light, light, alpha );
+		}
+		R_BindAnimatedImage( &stage->bundle[0] );
+		GL_State( stage->stateBits );
+		if ( !GLX_CompatDrawElementsClassified( GL_TRIANGLES, draw.count, GL_UNSIGNED_SHORT,
+			(const GLvoid *)(intptr_t)draw.offset[3], GLX_LEGACY_DELEGATION_NONE,
+			GLX_DRAW_STREAM_GENERIC, flags, category ) ) {
+			break;
+		}
+		GLX_CompatRecordMaterialStage( stage, GLX_STAGE_PATH_GENERIC, input->numVertexes, input->numIndexes );
+		if ( r_speeds->integer == 7 ) {
+			GLX_CountIQMDraw( qtrue );
+		}
+	}
+	qglColor4f( 1, 1, 1, 1 );
+	GLX_CompatRestoreStreamElementArrayBuffer( oldElements );
+	GLX_CompatRestoreStreamArrayBuffer( 0 );
+	qglVertexPointer( 3, GL_FLOAT, sizeof( input->xyz[0] ), input->xyz );
+	qglTexCoordPointer( 2, GL_FLOAT, 0, input->texCoords[0] );
+	GLX_CompatRestoreStreamArrayBuffer( oldArray );
+	return i;
+}
+#endif
+
 /*
 ** RB_IterateStagesGeneric
 */
 static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 {
 	const shaderStage_t *pStage;
-	int stage;
+	int stage = 0;
 
-	for ( stage = 0; stage < MAX_SHADER_STAGES; stage++ )
+#if defined( RENDERER_GLX ) && defined( USE_PMLIGHT )
+	if ( input->numPasses == 4 && input->iqmSections ) {
+		stage = GLX_DrawIQMOutfit( input );
+	}
+#endif
+	for ( ; stage < MAX_SHADER_STAGES; stage++ )
 	{
 		pStage = tess.xstages[ stage ];
 		if ( !pStage )
@@ -2326,9 +2658,43 @@ void RB_StageIteratorGeneric( void )
 
 	RB_DeformTessGeometry();
 #ifdef USE_PMLIGHT
+	if ( tess.csmCasterPass ) {
+#ifdef RENDERER_GLX
+		shadowBinding_t *entry = RB_ShadowBinding();
+		csmWriteBounds_t local = { 0 };
+		csmWriteBounds_t *bounds = entry ? &entry->bounds : &local;
+		if ( rb_deferredCasters && ( !entry || !entry->buffer || !entry->bounds.valid ) ) {
+			RB_ExpandDeferredCasters();
+		}
+		if ( RB_GLXSkipSunCaster( bounds ) ) {
+			rb_deferredCasters = 0;
+			return;
+		}
+		RB_TrackCSMWrites( bounds );
+#else
+		RB_TrackCSMWrites( NULL );
+#endif
+	}
 	if ( tess.csmCasterPass && ARB_DrawCSMCaster() ) {
+#ifdef RENDERER_GLX
+		RB_FinishCasterReplay();
+#endif
 		return;
 	}
+#ifdef RENDERER_GLX
+	if ( (backEnd.viewParms.passFlags & VPF_DLIGHT_SHADOW) && !tess.csmCasterPass &&
+		r_glxLightShadowFastPath->integer && GLX_IQMBatch() &&
+		GLX_CompatIQMRanges( NULL ) && !GLX_CompatStreamDrawEnabled() &&
+		ARB_DrawIQMLightCaster() ) {
+		RB_FinishCasterReplay();
+		return;
+	}
+	// Mixed batches, an unavailable program or a failed buffered draw
+	// must have full client inputs before the CPU applies per-light bias.
+	if ( rb_deferredCasters ) {
+		RB_ExpandDeferredCasters();
+	}
+#endif
 	RB_ApplyDlightShadowCasterNormalBias();
 #endif
 
@@ -2409,7 +2775,8 @@ void RB_StageIteratorGeneric( void )
 	if ( qglLockArraysEXT )
 	{
 #ifdef RENDERER_GLX
-		if ( !GLX_CompatStreamDrawEnabled() )
+		if ( !GLX_CompatStreamDrawEnabled() &&
+			!( ( GLX_IQMBatch() || GLX_BufferClientBatch() ) && GLX_CompatIQMRanges( NULL ) ) )
 #endif
 		{
 			qglLockArraysEXT( 0, input->numVertexes );
@@ -2488,16 +2855,29 @@ void RB_EndSurface( void ) {
 		return;
 	}
 
-	if ( input->numIndexes > SHADER_MAX_INDEXES ) {
+#ifdef RENDERER_GLX
+	// Only the pure IQM path owns the extra capacity. Specialized paths
+	// still use per-surface scratch sized for the original retail limits.
+	if ( ( input->numIndexes > SHADER_MAX_INDEXES || input->numVertexes > SHADER_MAX_VERTEXES ) &&
+		( input->numIndexes != input->iqmIndexes || input->numVertexes != input->iqmVertexes ) ) {
+		ri.Error( ERR_DROP, "RB_EndSurface() - oversized non-IQM batch" );
+	}
+#endif
+	if ( input->numIndexes > TESS_DRAW_INDEXES ) {
 		ri.Error( ERR_DROP, "RB_EndSurface() - SHADER_MAX_INDEXES hit" );
 	}
 
-	if ( input->numVertexes > SHADER_MAX_VERTEXES ) {
+	if ( input->numVertexes > TESS_DRAW_VERTS ) {
 		ri.Error( ERR_DROP, "RB_EndSurface() - SHADER_MAX_VERTEXES hit" );
 	}
 
 	if ( tess.shader == tr.shadowShader ) {
+		const int64_t start = rb_stencilProfile ? ri.Microseconds() : 0;
 		RB_ShadowTessEnd();
+		if ( rb_stencilProfile ) {
+			rb_stencilProfile->volumeUs += ri.Microseconds() - start;
+			rb_stencilProfile->volumes++;
+		}
 		return;
 	}
 
@@ -2519,7 +2899,8 @@ void RB_EndSurface( void ) {
 
 #ifdef USE_PMLIGHT
 	if ( tess.csmShadowPass ) {
-		ARB_CSMShadowPass();
+		R_FilterBakedReceivers();
+		if ( tess.numIndexes ) ARB_CSMShadowPass( 0 );
 		tess.csmShadowPass = qfalse;
 		tess.numIndexes = 0;
 		tess.numVertexes = 0;

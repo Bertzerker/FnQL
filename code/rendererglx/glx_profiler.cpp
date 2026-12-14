@@ -15,6 +15,18 @@
 #ifndef GL_TIMESTAMP
 #define GL_TIMESTAMP 0x8E28
 #endif
+#ifndef GL_QUERY_COUNTER_BITS
+#define GL_QUERY_COUNTER_BITS 0x8864
+#endif
+#ifndef GL_SAMPLES_PASSED
+#define GL_SAMPLES_PASSED 0x8914
+#endif
+#ifndef GL_PRIMITIVES_SUBMITTED_ARB
+#define GL_PRIMITIVES_SUBMITTED_ARB 0x82EF
+#endif
+#ifndef GL_FRAGMENT_SHADER_INVOCATIONS_ARB
+#define GL_FRAGMENT_SHADER_INVOCATIONS_ARB 0x82F4
+#endif
 
 namespace glx {
 
@@ -58,6 +70,10 @@ const char *GLX_Profiler_GpuPassName( int pass )
 		return "dlight-shadow-atlas";
 	case GLX_GPU_PASS_CSM_SHADOW:
 		return "csm-shadow-atlas";
+	case GLX_GPU_PASS_CSM_RECEIVER:
+		return "csm-receiver";
+	case GLX_GPU_PASS_STENCIL:
+		return "stencil";
 	default:
 		return "unknown";
 	}
@@ -273,6 +289,9 @@ static void GLX_Profiler_ClearQueryState( ProfilerState *state )
 	state->writeIndex = 0;
 	state->passWriteIndex = 0;
 	state->passStackDepth = 0;
+	state->pipelineSlot = -1;
+	state->pipelineReady = qfalse;
+	state->pipelineReported = qfalse;
 	state->passTimerReady = qfalse;
 	state->initialized = qfalse;
 	state->queryActive = qfalse;
@@ -287,7 +306,100 @@ static qboolean GLX_Profiler_PassTimingEnabled( const ProfilerState &state )
 		state.r_glxGpuPassTiming && state.r_glxGpuPassTiming->integer ) ? qtrue : qfalse;
 }
 
-static void GLX_Profiler_RecordPassMilliseconds( ProfilerState *state, int pass, double milliseconds )
+static qboolean GLX_Profiler_CheckPipelineCounters( const Capabilities &caps )
+{
+	if ( !GLX_Caps_HasExtension( caps, "GL_ARB_pipeline_statistics_query" ) ) {
+		return qfalse;
+	}
+	using GetQueryivFn = void ( APIENTRY * )( GLenum, GLenum, GLint * );
+	const auto getQueryiv = reinterpret_cast<GetQueryivFn>( GLX_Profiler_GetProc( "glGetQueryiv", "glGetQueryivARB" ) );
+	if ( !getQueryiv ) {
+		return qfalse;
+	}
+	GLint primitives = 0, fragments = 0, samples = 0;
+	getQueryiv( GL_PRIMITIVES_SUBMITTED_ARB, GL_QUERY_COUNTER_BITS, &primitives );
+	getQueryiv( GL_FRAGMENT_SHADER_INVOCATIONS_ARB, GL_QUERY_COUNTER_BITS, &fragments );
+	getQueryiv( GL_SAMPLES_PASSED, GL_QUERY_COUNTER_BITS, &samples );
+	return ToQBool( primitives > 0 && fragments > 0 && samples > 0 );
+}
+
+// Keep the counters on the same ring slot as the timestamps. Only a
+// diagnostic shadow pass allocates IDs, and nested passes cannot own the
+// same GL query targets at once.
+static void GLX_Profiler_BeginPipelineCounters( ProfilerState *state, int slot )
+{
+	GpuPassQuery &query = state->passQueries[slot];
+	if ( ( query.pass != GLX_GPU_PASS_CSM_SHADOW && query.pass != GLX_GPU_PASS_CSM_RECEIVER &&
+		query.pass != GLX_GPU_PASS_STENCIL ) ||
+		!state->r_speeds || state->r_speeds->integer != 7 || state->pipelineSlot >= 0 ) {
+		return;
+	}
+	if ( state->pipelineReady && !query.pipeline[0] ) {
+		state->fns.GenQueries( 3, query.pipeline );
+		if ( !query.pipeline[0] || !query.pipeline[1] || !query.pipeline[2] ) {
+			state->pipelineReady = qfalse;
+		}
+	}
+	if ( !state->pipelineReady ) {
+		if ( !state->pipelineReported ) {
+			RI().Printf( PRINT_ALL, "glx: pipeline shadow statistics unavailable\n" );
+			state->pipelineReported = qtrue;
+		}
+		return;
+	}
+	state->fns.BeginQuery( GL_PRIMITIVES_SUBMITTED_ARB, query.pipeline[0] );
+	state->fns.BeginQuery( GL_FRAGMENT_SHADER_INVOCATIONS_ARB, query.pipeline[1] );
+	state->fns.BeginQuery( GL_SAMPLES_PASSED, query.pipeline[2] );
+	query.sunSegmentCount = 0;
+	query.sunIncomplete = qfalse;
+	query.hasPipeline = qtrue;
+	state->pipelineSlot = slot;
+}
+
+// GL permits only one active query per target. Split just the fragment
+// counter, keeping triangles and passed samples continuous. pipeline[1]
+// covers the first regular interval, then interior and regular alternate.
+void GLX_Profiler_SetSunInterior( ProfilerState *state, qboolean interior )
+{
+	if ( !state || state->pipelineSlot < 0 || !state->passTimerReady ) {
+		return;
+	}
+	GpuPassQuery &query = state->passQueries[state->pipelineSlot];
+	if ( query.pass != GLX_GPU_PASS_CSM_RECEIVER || !query.hasPipeline ||
+		query.sunIncomplete || ( query.sunSegmentCount & 1 ) == interior ) {
+		return;
+	}
+	if ( query.sunSegmentCount >= GLX_SUN_SEGMENTS ) {
+		query.sunIncomplete = qtrue;
+		return;
+	}
+	GLuint *next = &query.sunSegments[query.sunSegmentCount];
+	if ( interior && !next[0] ) {
+		// Reserve both IDs before ending the active query. On failure it
+		// continues to measure the full pass, without an interior subtotal.
+		state->fns.GenQueries( 2, next );
+		if ( !next[0] || !next[1] ) {
+			state->fns.DeleteQueries( 2, next );
+			next[0] = next[1] = 0;
+			query.sunIncomplete = qtrue;
+			return;
+		}
+	}
+	state->fns.EndQuery( GL_FRAGMENT_SHADER_INVOCATIONS_ARB );
+	state->fns.BeginQuery( GL_FRAGMENT_SHADER_INVOCATIONS_ARB, next[0] );
+	query.sunSegmentCount++;
+}
+
+static void GLX_Profiler_EndPipelineCounters( ProfilerState *state )
+{
+	state->fns.EndQuery( GL_SAMPLES_PASSED );
+	state->fns.EndQuery( GL_FRAGMENT_SHADER_INVOCATIONS_ARB );
+	state->fns.EndQuery( GL_PRIMITIVES_SUBMITTED_ARB );
+	state->pipelineSlot = -1;
+}
+
+static void GLX_Profiler_RecordPassMilliseconds( ProfilerState *state, int pass, double milliseconds,
+	unsigned int frame = 0 )
 {
 	if ( !state || pass < 0 || pass >= GLX_GPU_PASS_COUNT || milliseconds < 0.0 ) {
 		return;
@@ -298,6 +410,10 @@ static void GLX_Profiler_RecordPassMilliseconds( ProfilerState *state, int pass,
 	stats.lastMilliseconds = milliseconds;
 	stats.totalMilliseconds += milliseconds;
 	std::snprintf( stats.lastText, sizeof( stats.lastText ), "%.3fms", milliseconds );
+	if ( pass == GLX_GPU_PASS_STENCIL ) {
+		// Record the issuing frame. The nonblocking result may arrive later.
+		RI().Printf( PRINT_ALL, "glx: gpu stencil frame %u %.3f ms\n", frame, milliseconds );
+	}
 }
 
 static void GLX_Profiler_CollectResults( ProfilerState *state )
@@ -353,6 +469,47 @@ static void GLX_Profiler_CollectResults( ProfilerState *state )
 			continue;
 		}
 
+		if ( query.hasPipeline ) {
+			GLint trianglesReady = 0, fragmentsReady = 0, samplesReady = 0;
+			state->fns.GetQueryObjectiv( query.pipeline[0], GL_QUERY_RESULT_AVAILABLE, &trianglesReady );
+			state->fns.GetQueryObjectiv( query.pipeline[1], GL_QUERY_RESULT_AVAILABLE, &fragmentsReady );
+			state->fns.GetQueryObjectiv( query.pipeline[2], GL_QUERY_RESULT_AVAILABLE, &samplesReady );
+			for ( int j = 0; fragmentsReady && j < query.sunSegmentCount; ++j ) {
+				fragmentsReady = 0;
+				state->fns.GetQueryObjectiv( query.sunSegments[j], GL_QUERY_RESULT_AVAILABLE, &fragmentsReady );
+			}
+			if ( !trianglesReady || !fragmentsReady || !samplesReady ) {
+				sawPassUnavailable = qtrue;
+				continue;
+			}
+			// These passes submit triangle geometry. Invocations count
+			// fragment shader work, not the number of unique pixels written.
+			GLXQueryResult64 triangles = 0, fragments = 0, samples = 0;
+			state->fns.GetQueryObjectui64v( query.pipeline[0], GL_QUERY_RESULT, &triangles );
+			state->fns.GetQueryObjectui64v( query.pipeline[1], GL_QUERY_RESULT, &fragments );
+			state->fns.GetQueryObjectui64v( query.pipeline[2], GL_QUERY_RESULT, &samples );
+			char detail[64] = {};
+			if ( query.pass == GLX_GPU_PASS_CSM_RECEIVER ) {
+				GLXQueryResult64 interior = 0;
+				for ( int j = 0; j < query.sunSegmentCount; ++j ) {
+					GLXQueryResult64 value = 0;
+					state->fns.GetQueryObjectui64v( query.sunSegments[j], GL_QUERY_RESULT, &value );
+					fragments += value;
+					if ( !( j & 1 ) ) {
+						interior += value;
+					}
+				}
+				if ( query.sunIncomplete || ( query.sunSegmentCount & 1 ) ) {
+					std::snprintf( detail, sizeof( detail ), " interior-invocations n/a" );
+				} else {
+					std::snprintf( detail, sizeof( detail ), " interior-invocations %llu", interior );
+				}
+			}
+			RI().Printf( PRINT_ALL, "glx: pipeline %s frame %u triangles %llu fragment-invocations %llu samples-passed %llu%s\n",
+				GLX_Profiler_GpuPassName( query.pass ), query.pipelineFrame, triangles, fragments, samples, detail );
+			query.hasPipeline = qfalse;
+		}
+
 		if ( state->fns.GetQueryObjectui64v ) {
 			GLXQueryResult64 startNanoseconds = 0;
 			GLXQueryResult64 endNanoseconds = 0;
@@ -360,7 +517,7 @@ static void GLX_Profiler_CollectResults( ProfilerState *state )
 			state->fns.GetQueryObjectui64v( query.endQuery, GL_QUERY_RESULT, &endNanoseconds );
 			if ( endNanoseconds >= startNanoseconds ) {
 				GLX_Profiler_RecordPassMilliseconds( state, query.pass,
-					static_cast<double>( endNanoseconds - startNanoseconds ) / 1000000.0 );
+					static_cast<double>( endNanoseconds - startNanoseconds ) / 1000000.0, query.pipelineFrame );
 			}
 		} else if ( state->fns.GetQueryObjectuiv ) {
 			GLuint startNanoseconds = 0;
@@ -369,7 +526,7 @@ static void GLX_Profiler_CollectResults( ProfilerState *state )
 			state->fns.GetQueryObjectuiv( query.endQuery, GL_QUERY_RESULT, &endNanoseconds );
 			if ( endNanoseconds >= startNanoseconds ) {
 				GLX_Profiler_RecordPassMilliseconds( state, query.pass,
-					static_cast<double>( endNanoseconds - startNanoseconds ) / 1000000.0 );
+					static_cast<double>( endNanoseconds - startNanoseconds ) / 1000000.0, query.pipelineFrame );
 			}
 		}
 
@@ -393,6 +550,7 @@ void GLX_Profiler_RegisterCvars( ProfilerState *state )
 	state->r_glxGpuTiming = RI().Cvar_Get( "r_glxGpuTiming", "1", CVAR_ARCHIVE_ND | CVAR_DEVELOPER );
 	RI().Cvar_SetDescription( state->r_glxGpuTiming, "Collect non-blocking GLx backend GPU timings with timer queries when supported." );
 	state->r_glxGpuPassTiming = RI().Cvar_Get( "r_glxGpuPassTiming", "1", CVAR_ARCHIVE_ND | CVAR_DEVELOPER );
+	state->r_speeds = RI().Cvar_Get( "r_speeds", "0", CVAR_CHEAT );
 	RI().Cvar_SetDescription( state->r_glxGpuPassTiming, "Collect non-blocking GLx pass timings with timestamp timer queries when supported." );
 
 	if ( state->lastGpuText[0] == '\0' ) {
@@ -456,6 +614,9 @@ void GLX_Profiler_OnOpenGLReady( ProfilerState *state, const Capabilities &caps 
 				state->passQueries[i].pass = -1;
 			}
 			state->passTimerReady = qtrue;
+			if ( state->fns.GetQueryObjectui64v ) {
+				state->pipelineReady = GLX_Profiler_CheckPipelineCounters( caps );
+			}
 		} else {
 			RI().Printf( PRINT_DEVELOPER, "GLx pass timer query allocation failed.\n" );
 		}
@@ -474,7 +635,16 @@ void GLX_Profiler_Shutdown( ProfilerState *state )
 	if ( state->initialized && state->fns.DeleteQueries && state->passQueries[0].startQuery ) {
 		GLuint passQueryIds[GLX_PASS_QUERY_IDS] = {};
 
+		if ( state->pipelineSlot >= 0 ) {
+			GLX_Profiler_EndPipelineCounters( state );
+		}
 		for ( int i = 0; i < GLX_PASS_QUERY_COUNT; i++ ) {
+			if ( state->passQueries[i].pipeline[0] || state->passQueries[i].pipeline[1] || state->passQueries[i].pipeline[2] ) {
+				state->fns.DeleteQueries( 3, state->passQueries[i].pipeline );
+			}
+			if ( state->passQueries[i].sunSegments[0] ) {
+				state->fns.DeleteQueries( GLX_SUN_SEGMENTS, state->passQueries[i].sunSegments );
+			}
 			passQueryIds[i * 2] = state->passQueries[i].startQuery;
 			passQueryIds[i * 2 + 1] = state->passQueries[i].endQuery;
 		}
@@ -559,12 +729,14 @@ void GLX_Profiler_BeginGpuPassTimer( ProfilerState *state, int pass )
 		return;
 	}
 	query = &state->passQueries[state->passWriteIndex];
-	if ( query->pending ) {
+	if ( query->pending || state->pipelineSlot == state->passWriteIndex ) {
 		state->passQueryRingFullSkips++;
 		return;
 	}
 
 	query->pass = pass;
+	query->pipelineFrame = state->frames + 1;
+	GLX_Profiler_BeginPipelineCounters( state, state->passWriteIndex );
 	state->fns.QueryCounter( query->startQuery, GL_TIMESTAMP );
 	state->passStack[state->passStackDepth].pass = pass;
 	state->passStack[state->passStackDepth].slot = state->passWriteIndex;
@@ -575,7 +747,7 @@ void GLX_Profiler_BeginGpuPassTimer( ProfilerState *state, int pass )
 void GLX_Profiler_EndGpuPassTimer( ProfilerState *state, int pass )
 {
 	if ( !state || pass < 0 || pass >= GLX_GPU_PASS_COUNT ||
-		!GLX_Profiler_PassTimingEnabled( *state ) || state->passStackDepth <= 0 ) {
+		!state->passTimerReady || state->passStackDepth <= 0 ) {
 		return;
 	}
 
@@ -600,6 +772,9 @@ void GLX_Profiler_EndGpuPassTimer( ProfilerState *state, int pass )
 	}
 
 	state->fns.QueryCounter( state->passQueries[slot].endQuery, GL_TIMESTAMP );
+	if ( state->pipelineSlot == slot ) {
+		GLX_Profiler_EndPipelineCounters( state );
+	}
 	state->passQueries[slot].pending = qtrue;
 	state->gpuPassQueries++;
 }

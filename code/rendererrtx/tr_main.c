@@ -3224,6 +3224,33 @@ static void R_AddEntitySurfaces( void ) {
 				continue;
 			}
 			shader = R_GetShaderByHandle( ent->e.customShader );
+			if ( ent->e.reType == RT_SPRITE && shader && ent->e.radius > 0.0f ) {
+				vec3_t delta;
+				float viewDist, projX, projY;
+				shader_t *vecShader = NULL;
+				float vs1 = 0.0f, vt1 = 0.0f, vs2 = 1.0f, vt2 = 1.0f;
+				int rasterSize = 0;
+
+				VectorSubtract( ent->e.origin, tr.viewParms.or.origin, delta );
+				viewDist = DotProduct( delta, tr.viewParms.or.axis[0] );
+				projX = fabsf( tr.viewParms.projectionMatrix[0] );
+				projY = fabsf( tr.viewParms.projectionMatrix[5] );
+				if ( R_VectorResolveSprite( shader, ent->e.radius, viewDist,
+						( tr.viewParms.projectionMatrix[15] != 0.0f ), projX, projY,
+						tr.viewParms.viewportWidth, tr.viewParms.viewportHeight,
+						&vecShader, &vs1, &vt1, &vs2, &vt2, &rasterSize ) ) {
+					shader = vecShader;
+					if ( !ent->hasVectorUV || rasterSize >= ent->vectorSize ) {
+						ent->hasVectorUV = qtrue;
+						ent->vectorUV[0] = vs1;
+						ent->vectorUV[1] = vt1;
+						ent->vectorUV[2] = vs2;
+						ent->vectorUV[3] = vt2;
+						ent->vectorSize = rasterSize;
+						ent->vectorShader = vecShader;
+					}
+				}
+			}
 			R_AddDrawSurf( &entitySurface, shader, R_SpriteFogNum( ent ), 0 );
 			break;
 

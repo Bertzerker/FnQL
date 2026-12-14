@@ -43,6 +43,8 @@ static	byte		*fileBase;
 
 static int	c_gridVerts;
 
+
+
 //===============================================================================
 
 static void R_LoadGlobalFogForWorld( void )
@@ -231,6 +233,7 @@ void R_ColorShiftLightingBytes( const byte in[4], byte out[4], qboolean hasAlpha
 
 
 #define LIGHTMAP_SIZE 128
+#include "../renderercommon/tr_baked_lighting.inc"
 #define LIGHTMAP_BORDER 2
 #define LIGHTMAP_LEN (LIGHTMAP_SIZE + LIGHTMAP_BORDER*2)
 
@@ -2086,12 +2089,14 @@ static void ParseFace( const dsurface_t *ds, const drawVert_t *verts, msurface_t
 	cv->numPoints = numPoints;
 	cv->numIndices = numIndexes;
 	cv->ofsIndices = ofsIndexes;
+	ClearBounds( cv->bounds[0], cv->bounds[1] );
 
 	verts += LittleLong( ds->firstVert );
 	for ( i = 0 ; i < numPoints ; i++ ) {
 		for ( j = 0 ; j < 3 ; j++ ) {
 			cv->points[i][j] = LittleFloat( verts[i].xyz[j] );
 		}
+		AddPointToBounds( cv->points[i], cv->bounds[0], cv->bounds[1] );
 		for ( j = 0 ; j < 2 ; j++ ) {
 			cv->points[i][3+j] = LittleFloat( verts[i].st[j] );
 			cv->points[i][5+j] = LittleFloat( verts[i].lightmap[j] );
@@ -3210,8 +3215,12 @@ static void R_LoadSubmodels( const lump_t *l ) {
 			out->bounds[1][j] = LittleFloat (in->maxs[j]);
 		}
 
-		out->firstSurface = s_worldData.surfaces + LittleLong( in->firstSurface );
 		out->numSurfaces = LittleLong( in->numSurfaces );
+		if ( out->numSurfaces < 0 || LittleLong( in->firstSurface ) < 0 ||
+			LittleLong( in->firstSurface ) > s_worldData.numsurfaces - out->numSurfaces ) {
+			ri.Error( ERR_DROP, "%s(): invalid submodel surface range", __func__ );
+		}
+		out->firstSurface = s_worldData.surfaces + LittleLong( in->firstSurface );
 	}
 }
 
@@ -3786,6 +3795,13 @@ static void R_LoadEntities( const lump_t *l ) {
 			RE_RemapShader(value, s, "0");
 			continue;
 		}
+		// A distance-clipped VIS row describes a camera far plane, not
+		// occlusion. Keep the radius-only point-shadow traversal on such maps.
+		if ( !Q_stricmp( keyname, "_farplanedist" ) || !Q_stricmp( keyname, "fogclip" ) ||
+			!Q_stricmp( keyname, "distancecull" ) ) {
+			w->distanceLimitedVis = qtrue;
+			continue;
+		}
 		// check for a different grid size
 		if (!Q_stricmp(keyname, "gridsize")) {
 			//sscanf(value, "%f %f %f", &w->lightGridSize[0], &w->lightGridSize[1], &w->lightGridSize[2] );
@@ -3878,6 +3894,7 @@ void RE_LoadWorldMap( const char *name ) {
 
 	// clear tr.world so if the level fails to load, the next
 	// try will not look at the partially loaded version
+	RB_InvalidateCSMWorld();
 	tr.world = NULL;
 
 	Com_Memset( &s_worldData, 0, sizeof( s_worldData ) );
@@ -3924,12 +3941,14 @@ void RE_LoadWorldMap( const char *name ) {
 	}
 
 	// load into heap
+	R_BeginBakedLighting( s_worldData.baseName, buffer.b, size, &header->lumps[LUMP_LIGHTMAPS] );
 	R_LoadLightmaps( &header->lumps[LUMP_LIGHTMAPS] );
 	R_PreLoadFogs( &header->lumps[LUMP_FOGS] );
 	R_LoadShaders( &header->lumps[LUMP_SHADERS] );
 	R_LoadPlanes( &header->lumps[LUMP_PLANES] );
 	R_LoadFogs( &header->lumps[LUMP_FOGS], &header->lumps[LUMP_BRUSHES], &header->lumps[LUMP_BRUSHSIDES] );
 	R_LoadSurfaces( &header->lumps[LUMP_SURFACES], &header->lumps[LUMP_DRAWVERTS], &header->lumps[LUMP_DRAWINDEXES] );
+	R_EndBakedLighting();
 	R_LoadMarksurfaces( &header->lumps[LUMP_LEAFSURFACES] );
 	R_LoadNodesAndLeafs( &header->lumps[LUMP_NODES], &header->lumps[LUMP_LEAFS] );
 	R_LoadSubmodels( &header->lumps[LUMP_MODELS] );

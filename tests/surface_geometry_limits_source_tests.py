@@ -55,12 +55,39 @@ class SurfaceGeometryLimitsSourceTests(unittest.TestCase):
                 encoding="utf-8"
             )
             with self.subTest(renderer=renderer):
-                self.assertIn("indexes[SHADER_MAX_INDEXES]", local)
-                self.assertIn("xyz[SHADER_MAX_VERTEXES*2]", local)
-                self.assertIn("normal[SHADER_MAX_VERTEXES]", local)
-                self.assertIn("vertexColors[SHADER_MAX_VERTEXES]", local)
+                verts, indices = "SHADER_MAX_VERTEXES", "SHADER_MAX_INDEXES"
+                if renderer == "renderer":
+                    self.assertIn("#define TESS_DRAW_VERTS (GLX_IQM_BATCH_SCALE * SHADER_MAX_VERTEXES)", local)
+                    self.assertIn("#define TESS_DRAW_INDEXES (GLX_IQM_BATCH_SCALE * SHADER_MAX_INDEXES)", local)
+                    self.assertIn("#define TESS_DRAW_VERTS SHADER_MAX_VERTEXES", local)
+                    self.assertIn("#define TESS_DRAW_INDEXES SHADER_MAX_INDEXES", local)
+                    verts, indices = "TESS_DRAW_VERTS", "TESS_DRAW_INDEXES"
+                self.assertIn(f"indexes[{indices}]", local)
+                self.assertIn(f"xyz[{verts}*2]", local)
+                self.assertIn(f"normal[{verts}]", local)
+                self.assertIn(f"vertexColors[{verts}]", local)
                 # a literal budget here would silently desync from qfiles.h
                 self.assertNotRegex(local, r"\[\s*(?:1000|2000|2001)\s*\]")
+
+    def test_glx_expansion_is_local_to_compatible_iqm_sections(self) -> None:
+        renderer = ROOT / "code/renderer"
+        iqm = (renderer / "tr_model_iqm.c").read_text(encoding="utf-8")
+        guard = iqm.split("static qboolean RB_IQMCanAppend(", 1)[1].split("\n}", 1)[0]
+        for condition in ("!r_glxIQMDrawBatch->integer", "r_glxIQMDrawBatch->integer == 1 && !tr.csm.enabled",
+                          "tess.numVertexes != tess.iqmVertexes",
+                          "tess.numIndexes != tess.iqmIndexes", "tess.fogNum", "shader->numDeforms",
+                          "r_celShading", "tess.liquidSort == SS_OPAQUE", "shader->sort == SS_OPAQUE",
+                          "tess.numPasses == 1", "tess.dlightPass", "tess.csmShadowPass",
+                          "tess.csmCasterPass", "VPF_DLIGHT_SHADOW", "skipSmallBatches", "skipLargeBatches",
+                          "tess.numVertexes + surf->num_vertexes > TESS_DRAW_VERTS",
+                          "tess.numIndexes + surf->num_triangles * 3 > TESS_DRAW_INDEXES"):
+            self.assertIn(condition, guard)
+        self.assertIn("mesh->num_vertexes > SHADER_MAX_VERTEXES", iqm)
+        self.assertIn("mesh->num_triangles*3 > SHADER_MAX_INDEXES", iqm)
+        self.assertIn("!RB_IQMCanAppend( surf )", iqm)
+        shade = (renderer / "tr_shade.c").read_text(encoding="utf-8")
+        self.assertIn("input->numIndexes > TESS_DRAW_INDEXES", shade)
+        self.assertIn("input->numVertexes > TESS_DRAW_VERTS", shade)
 
     def test_overflow_predicates_allow_the_exact_retail_capacity(self) -> None:
         for renderer in RENDERER_DIRS:
@@ -88,6 +115,19 @@ class SurfaceGeometryLimitsSourceTests(unittest.TestCase):
                 encoding="utf-8"
             )
             with self.subTest(renderer=renderer):
+                if renderer in ("renderer", "renderervk"):
+                    include = '#include "../renderercommon/tr_iqm_skin.h"'
+                    self.assertIn(include, iqm)
+                    iqm = iqm.replace(include, (ROOT / "code/renderercommon/tr_iqm_skin.h").read_text(encoding="utf-8"))
+                    self.assertIn("float vertices[SHADER_MAX_VERTEXES * 12];", iqm)
+                    self.assertIn("float normals[SHADER_MAX_VERTEXES * 9];", iqm)
+                    self.assertIn("static iqmScratch_t rb_skinScratch;", iqm)
+                    self.assertIn("static iqmScratch_t scratch[3];", iqm)
+                    self.assertIn("float *influenceVtxMat = scratch->vertices;", iqm)
+                    self.assertIn("float *influenceNrmMat = scratch->normals;", iqm)
+                    self.assertNotRegex(iqm, r"(?m)^\s*iqmScratch_t\s+\w+")
+                    if renderer == "renderervk":
+                        continue
                 self.assertIn(
                     "static float\tinfluenceVtxMat[SHADER_MAX_VERTEXES * 12];", iqm
                 )

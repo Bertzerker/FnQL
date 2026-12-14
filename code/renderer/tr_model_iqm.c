@@ -22,7 +22,20 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 
+#if defined(_WIN64) && ( !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600 )
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #include "tr_local.h"
+#ifdef RENDERER_GLX
+#include "../renderercommon/tr_iqm_stencil.h"
+#endif
+#if defined(_WIN64) && defined(USE_PMLIGHT)
+#include <windows.h>
+#endif
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 #define	LL(x) x=LittleLong(x)
 
@@ -183,9 +196,13 @@ qboolean R_LoadIQM( model_t *mod, void *buffer, int filesize, const char *mod_na
 	int			i, j, k;
 	iqmTransform_t		*transform;
 	float			*mat, *matInv;
-	size_t			size, joint_names;
+	uint64_t		size;
+	size_t			joint_names;
 	byte			*dataPtr;
 	iqmData_t		*iqmData;
+#ifdef RENDERER_GLX
+	iqmStencilEdge_t *stencilEdges = NULL;
+#endif
 	srfIQModel_t		*surface;
 	char			meshName[MAX_QPATH];
 	int				vertexArrayFormat[IQM_COLOR+1];
@@ -574,6 +591,9 @@ qboolean R_LoadIQM( model_t *mod, void *buffer, int filesize, const char *mod_na
 	size = sizeof(iqmData_t);
 	if( header->num_meshes ) {
 		size += header->num_meshes * sizeof( srfIQModel_t ); // surfaces
+#ifdef RENDERER_GLX
+		size += R_IQMStencilBytes( header->num_triangles );
+#endif
 		size += header->num_triangles * 3 * sizeof(int);	// triangles
 		size += header->num_vertexes * 3 * sizeof(float);	// positions
 		size += header->num_vertexes * 2 * sizeof(float);	// texcoords
@@ -605,7 +625,7 @@ qboolean R_LoadIQM( model_t *mod, void *buffer, int filesize, const char *mod_na
 		size += header->num_joints * 12 * sizeof(float);	// inverse bind joint matricies
 	}
 	if( header->num_poses ) {
-		size += header->num_poses * header->num_frames * sizeof(iqmTransform_t); // pose transforms
+		size += (uint64_t)header->num_poses * header->num_frames * sizeof(iqmTransform_t); // pose transforms
 	}
 	if( header->ofs_bounds ) {
 		size += header->num_frames * 6 * sizeof(float);		// model bounds
@@ -613,8 +633,12 @@ qboolean R_LoadIQM( model_t *mod, void *buffer, int filesize, const char *mod_na
 		size += 6 * sizeof(float);							// model bounds
 	}
 
+	if ( size > INT_MAX ) {
+		return qfalse;
+	}
 	mod->type = MOD_IQM;
-	iqmData = (iqmData_t *)ri.Hunk_Alloc( size, h_low );
+	iqmData = (iqmData_t *)ri.Hunk_Alloc( (int)size, h_low );
+	mod->dataSize = (int)size;
 	mod->modelData = iqmData;
 
 	// fill header
@@ -630,6 +654,12 @@ qboolean R_LoadIQM( model_t *mod, void *buffer, int filesize, const char *mod_na
 	if( header->num_meshes ) {
 		iqmData->surfaces = (struct srfIQModel_s*)dataPtr;
 		dataPtr += header->num_meshes * sizeof( srfIQModel_t );
+#ifdef RENDERER_GLX
+		if ( R_IQMStencilBytes( header->num_triangles ) ) {
+			stencilEdges = (iqmStencilEdge_t *)dataPtr;
+			dataPtr += R_IQMStencilBytes( header->num_triangles );
+		}
+#endif
 
 		iqmData->triangles = (int*)dataPtr;
 		dataPtr += header->num_triangles * 3 * sizeof(int);		// triangles
@@ -722,7 +752,6 @@ qboolean R_LoadIQM( model_t *mod, void *buffer, int filesize, const char *mod_na
 			iqmData->triangles[3*i+1] = triangle->vertex[1];
 			iqmData->triangles[3*i+2] = triangle->vertex[2];
 		}
-
 		// copy vertexarrays and indexes
 		vertexarray = (iqmVertexArray_t *)((byte *)header + header->ofs_vertexarrays);
 		for( i = 0; i < header->num_vertexarrays; i++, vertexarray++ ) {
@@ -829,6 +858,10 @@ qboolean R_LoadIQM( model_t *mod, void *buffer, int filesize, const char *mod_na
 				}
 			}
 		}
+#ifdef RENDERER_GLX
+		// Vertex positions and the section-local blend IDs are now complete.
+		R_BuildIQMStencilEdges( iqmData, stencilEdges, allocateInfluences && r_stencilSeams->integer );
+#endif
 	}
 
 	if( header->num_joints )
@@ -987,6 +1020,10 @@ static qboolean R_IQMModelBounds( const iqmData_t *data, const trRefEntity_t *en
 	return qtrue;
 }
 
+#ifdef USE_PMLIGHT
+#include "../renderercommon/tr_csm_iqm_view.h"
+#endif
+
 /*
 =============
 R_CullIQM
@@ -1077,7 +1114,7 @@ void R_AddIQMSurfaces( trRefEntity_t *ent,
 	int			i, j;
 	qboolean		personalModel;
 	qboolean		personalShadowCaster;
-	int			cull;
+	int			cull = CULL_CLIP;
 	int			fogNum;
 	shader_t		*shader;
 	const skin_t			*skin;
@@ -1144,14 +1181,23 @@ void R_AddIQMSurfaces( trRefEntity_t *ent,
 		//
 		cull = R_CullIQM ( data, ent );
 		if ( cull == CULL_OUT ) {
-			return;
+#ifdef USE_PMLIGHT
+			if ( R_IQMSunShadowInView( data, ent ) ) {
+				// Reuse the depth-only submission path. No main, lighting or receiver draw.
+				personalModel = qtrue;
+				personalShadowCaster = qtrue;
+			} else
+#endif
+			{
+				return;
+			}
 		}
 	}
 
 	//
 	// set up lighting now that we know we aren't culled
 	//
-	if ( !casterContext && ( !personalModel || r_shadows->integer > 1 ) ) {
+	if ( !casterContext && cull != CULL_OUT && ( !personalModel || r_shadows->integer > 1 ) ) {
 		R_SetupEntityLighting( &tr.refdef, ent );
 	}
 
@@ -1307,6 +1353,247 @@ static void ComputePoseMats( iqmData_t *data, int frame, int oldframe,
 	}
 }
 
+#ifdef RENDERER_GLX
+#include "../renderercommon/tr_iqm_skin.h"
+
+// File limits and pose scratch remain per section. Only combine adjacent,
+// complete IQM sections within an existing batch. A different material,
+// transform, light, cube face or cascade still ends the batch as before.
+#ifdef USE_PMLIGHT
+// The outfit shader writes opaque depth before painting, wear and the tint.
+// Only allow this exact sequence on adjacent parts of a single IQM mesh.
+qboolean RB_IQMOutfitLayers( void )
+{
+	const shader_t *shader = tess.shader;
+	static const unsigned int states[4] = {
+		GLS_DEFAULT,
+		GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA,
+		GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA,
+		GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA
+	};
+	int i;
+
+	if ( !shader || tess.numPasses != 4 || !tess.xstages || tess.xstages[4] ||
+		tess.iqmOutfitBlocked || tess.dlightPass || tess.csmShadowPass || tess.csmCasterPass ||
+		( backEnd.viewParms.passFlags & VPF_DLIGHT_SHADOW ) ||
+		shader->polygonOffset || shader->remappedShader || shader->dfType != DFT_NONE ||
+		tess.fogNum || shader->numDeforms || tess.vboIndex || r_celShading->integer ||
+		tess.liquidSort != SS_OPAQUE || shader->sort != SS_OPAQUE || shader->entityMergable ||
+		qlRendererCvars.forceMergeEntities->integer || !R_GetDlightMode() ) {
+		return qfalse;
+	}
+	for ( i = 0; i < 4; ++i ) {
+		const shaderStage_t *stage = tess.xstages[i];
+		if ( !stage || !stage->active || stage->mtEnv || stage->depthFragment ||
+			stage->rgbGen != ( ( i & 1 ) ? CGEN_ENTITY : CGEN_IDENTITY_LIGHTING ) ||
+			stage->alphaGen != ( i == 3 ? AGEN_CONST : AGEN_IDENTITY ) ||
+			stage->stateBits != states[i] || stage->adjustColorsForFog != ACFF_NONE ||
+			stage->bundle[0].vertexLightmap || stage->bundle[0].isVideoMap || stage->bundle[0].isScreenMap ||
+			stage->bundle[0].numImageAnimations > 1 || !stage->bundle[0].image[0] ||
+			stage->bundle[0].tcGen != TCGEN_TEXTURE || stage->bundle[0].numTexMods ) {
+			return qfalse;
+		}
+	}
+	return tess.xstages[0]->bundle[0].image[0] == tess.xstages[3]->bundle[0].image[0];
+}
+
+static qboolean RB_IQMCanGroupLayers( const srfIQModel_t *surf )
+{
+	int i;
+
+	if ( tess.iqmSections <= 0 || tess.iqmSections >= ARRAY_LEN( tess.iqmOrder ) ) {
+		return qfalse;
+	}
+	for ( i = 0; i < tess.iqmSections; ++i ) {
+		const srfIQModel_t *part = tess.iqmOrder[i];
+		if ( !part || part == surf || part->data != surf->data ) {
+			return qfalse;
+		}
+	}
+	return RB_IQMOutfitLayers();
+}
+
+static qboolean RB_IQMCanAppend( const srfIQModel_t *surf )
+{
+	const shader_t *shader = tess.shader;
+	const qboolean layers = r_glxIQMGroup->integer == 1 && tess.numPasses == 4 && RB_IQMCanGroupLayers( surf );
+	// The four-stage base pass saves four submissions per join even without sun shadows.
+	if ( !r_glxIQMDrawBatch->integer || ( r_glxIQMDrawBatch->integer == 1 && !tr.csm.enabled && !layers ) ||
+		!shader || tess.numVertexes != tess.iqmVertexes || tess.numIndexes != tess.iqmIndexes ||
+		tess.numVertexes + surf->num_vertexes > TESS_DRAW_VERTS ||
+		tess.numIndexes + surf->num_triangles * 3 > TESS_DRAW_INDEXES ||
+		tess.vboIndex || tess.fogNum || shader->numDeforms || r_celShading->integer ||
+		shader->optimalStageIteratorFunc != RB_StageIteratorGeneric ||
+		shader == tr.shadowShader || shader == tr.enemyOutlineShader || shader == tr.enemyRimShader ||
+		qlRendererCvars.skipSmallBatches->integer || qlRendererCvars.skipLargeBatches->integer ||
+		qlRendererCvars.debugShaderIndex->integer || r_showtris->integer || r_shownormals->integer ) {
+		return qfalse;
+	}
+
+	if ( tess.csmShadowPass ) {
+		return shader == tr.whiteShader;
+	}
+	if ( tess.csmCasterPass ) {
+		return shader == tr.defaultShader && ARB_CSMCasterAvailable();
+	}
+	if ( backEnd.viewParms.passFlags & VPF_DLIGHT_SHADOW ) {
+		return shader == tr.defaultShader && r_glxLightShadowFastPath->integer;
+	}
+
+	// Keep other multipass blends, fog, liquid and debug overlays on the original path.
+	return R_GetDlightMode() && !shader->entityMergable && !qlRendererCvars.forceMergeEntities->integer &&
+		tess.liquidSort == SS_OPAQUE && shader->sort == SS_OPAQUE &&
+		( tess.dlightPass || layers || ( tess.numPasses == 1 && tess.xstages[0] && !tess.xstages[0]->depthFragment ) );
+}
+#endif
+
+#ifndef USE_PMLIGHT
+static
+#endif
+void RB_ExpandIQMSurface( const srfIQModel_t *surf, int firstVertex, int firstIndex ) {
+	const qboolean stencilOnly = ( tess.shader == tr.shadowShader && r_stencilIQM->integer );
+	iqmData_t	*data = surf->data;
+	const float *poseMats;
+#ifdef USE_PMLIGHT
+	iqmSkin_t *skin = NULL;
+#endif
+	float		*xyz;
+	float		*normal;
+	float		*texCoords;
+	byte		*color;
+	vec4_t		*outXYZ;
+	vec4_t		*outNormal;
+	float		*outTexCoord;
+	color4ub_t	*outColor;
+
+	int	frame = data->num_frames ? backEnd.currentEntity->e.frame % data->num_frames : 0;
+	int	oldframe = data->num_frames ? backEnd.currentEntity->e.oldframe % data->num_frames : 0;
+	float	backlerp = backEnd.currentEntity->e.backlerp;
+
+	int		*tri;
+	glIndex_t	*ptr;
+	glIndex_t	base;
+
+	xyz = &data->positions[surf->first_vertex * 3];
+	normal = &data->normals[surf->first_vertex * 3];
+	texCoords = &data->texcoords[surf->first_vertex * 2];
+
+	if ( data->colors ) {
+		color = &data->colors[surf->first_vertex * 4];
+	} else {
+		color = NULL;
+	}
+
+	outXYZ = &tess.xyz[firstVertex];
+	outNormal = &tess.normal[firstVertex];
+	outTexCoord = &tess.texCoords[0][firstVertex][0];
+	outColor = &tess.vertexColors[firstVertex];
+
+#ifdef USE_PMLIGHT
+	if ( data->num_poses && r_iqmWorkers->integer && ( rb_skinUsed || tr.csm.enabled ) ) {
+		skin = RB_FindIQMSkin( backEnd.currentEntity, surf, qfalse );
+		if ( skin ) {
+			if ( rb_stencilProfile ) rb_stencilProfile->hits++;
+			Com_Memcpy( outXYZ, rb_skinXYZ + skin->start, surf->num_vertexes * sizeof( vec4_t ) );
+			if ( !stencilOnly && ( !tess.csmShadowPass || !r_glxCsmReceiverFastPath->integer ) ) {
+				Com_Memcpy( outNormal, rb_skinNormals + skin->start, surf->num_vertexes * sizeof( vec4_t ) );
+			}
+			goto attributes;
+		}
+		if ( !stencilOnly && tr.csm.enabled ) {
+			skin = RB_FindIQMSkin( backEnd.currentEntity, surf, qtrue );
+		}
+	}
+#endif
+
+	if ( data->num_poses > 0 ) {
+		const int64_t start = rb_stencilProfile ? ri.Microseconds() : 0;
+		poseMats = RB_IQMPose( data, frame, oldframe, backlerp );
+
+		RB_SkinSection( surf, poseMats, outXYZ, outNormal, stencilOnly, &rb_skinScratch );
+		if ( rb_stencilProfile ) {
+			rb_stencilProfile->inlineUs += ri.Microseconds() - start;
+			rb_stencilProfile->misses++;
+		}
+
+	} else {
+		RB_CopyRigidIQM( outXYZ, xyz, surf->num_vertexes );
+		if ( !stencilOnly ) {
+			RB_CopyRigidIQM( outNormal, normal, surf->num_vertexes );
+		}
+	}
+
+#ifdef USE_PMLIGHT
+	if ( skin ) {
+		const size_t bytes = surf->num_vertexes * sizeof( vec4_t );
+		Com_Memcpy( rb_skinXYZ + skin->start, outXYZ, bytes );
+		Com_Memcpy( rb_skinNormals + skin->start, outNormal, bytes );
+	}
+attributes:
+	// Receiver depth equality needs the same positions and indexes as the
+	// base draw. Texture, color and normal arrays are disabled in this pass.
+	// Opaque sun casters also consume no UVs or colors, even when the
+	// depth program falls back from the VBO to client arrays.
+	if ( stencilOnly || ( tess.csmShadowPass && r_glxCsmReceiverFastPath->integer ) ||
+		( tess.csmCasterPass && tess.shader == tr.defaultShader && !tess.shader->numDeforms &&
+			!r_celShading->integer && ARB_CSMCasterAvailable() ) ) {
+		goto receiverIndexes;
+	}
+#endif
+	// Keep complete attributes for normal bias and alpha-tested stages.
+	Com_Memcpy( outTexCoord, texCoords, surf->num_vertexes * sizeof( vec2_t ) );
+	if ( color ) {
+		Com_Memcpy( outColor, color, surf->num_vertexes * sizeof( outColor[0] ) );
+	} else {
+		Com_Memset( outColor, 0, surf->num_vertexes * sizeof( outColor[0] ) );
+	}
+
+#ifdef USE_PMLIGHT
+receiverIndexes:
+#endif
+	tri = data->triangles + 3 * surf->first_triangle;
+	ptr = &tess.indexes[firstIndex];
+	base = firstVertex;
+
+	RB_CopyIQMIndexes( ptr, tri, 3 * surf->num_triangles, (int)base - surf->first_vertex );
+}
+
+void RB_IQMSurfaceAnim( const surfaceType_t *surface ) {
+	const srfIQModel_t *surf = (const srfIQModel_t *)surface;
+#ifdef USE_PMLIGHT
+	if ( rb_skinUsed && RB_IQMOutsideCamera( surf ) ) {
+		return;
+	}
+	if ( tess.dlightPass && rb_skinUsed && RB_IQMOutsideLight( surf, tess.light ) ) {
+		return;
+	}
+	// Only check eligibility when a normal batch would have to end.
+	if ( ( tess.numVertexes + surf->num_vertexes > SHADER_MAX_VERTEXES ||
+		tess.numIndexes + surf->num_triangles * 3 > SHADER_MAX_INDEXES ) &&
+		!RB_IQMCanAppend( surf ) ) {
+		RB_CHECKOVERFLOW( surf->num_vertexes, surf->num_triangles * 3 );
+	}
+#else
+	RB_CHECKOVERFLOW( surf->num_vertexes, surf->num_triangles * 3 );
+#endif
+
+#ifdef USE_PMLIGHT
+	if ( !(backEnd.viewParms.passFlags & VPF_DLIGHT_SHADOW) || !RB_DeferIQMCaster() )
+#endif
+	{
+		RB_ExpandIQMSurface( surf, tess.numVertexes, tess.numIndexes );
+	}
+
+	tess.numIndexes += 3 * surf->num_triangles;
+	tess.numVertexes += surf->num_vertexes;
+	tess.iqmVertexes += surf->num_vertexes;
+	tess.iqmIndexes += 3 * surf->num_triangles;
+	if ( tess.iqmSections < ARRAY_LEN( tess.iqmOrder ) ) {
+		tess.iqmOrder[tess.iqmSections] = surf;
+	}
+	tess.iqmSections++;
+}
+#else
 /*
 =================
 RB_AddIQMSurfaces
@@ -1529,6 +1816,8 @@ void RB_IQMSurfaceAnim( const surfaceType_t *surface ) {
 	tess.numIndexes += 3 * surf->num_triangles;
 	tess.numVertexes += surf->num_vertexes;
 }
+
+#endif
 
 int R_IQMLerpTag( orientation_t *tag, iqmData_t *data,
 		  int startFrame, int endFrame, 

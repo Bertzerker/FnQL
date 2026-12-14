@@ -22,7 +22,21 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 
+// The Win64 renderer uses the Vista+ native thread-pool API.
+#if defined(_WIN64) && ( !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600 )
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #include "tr_local.h"
+#ifdef USE_VULKAN
+#include "../renderercommon/tr_iqm_stencil.h"
+#endif
+#if defined(_WIN64) && defined(USE_PMLIGHT)
+#include <windows.h>
+#endif
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 #define	LL(x) x=LittleLong(x)
 
@@ -183,9 +197,13 @@ qboolean R_LoadIQM( model_t *mod, void *buffer, int filesize, const char *mod_na
 	int			i, j, k;
 	iqmTransform_t		*transform;
 	float			*mat, *matInv;
-	size_t			size, joint_names;
+	uint64_t		size;
+	size_t			joint_names;
 	byte			*dataPtr;
 	iqmData_t		*iqmData;
+#ifdef USE_VULKAN
+	iqmStencilEdge_t *stencilEdges = NULL;
+#endif
 	srfIQModel_t		*surface;
 	char			meshName[MAX_QPATH];
 	int				vertexArrayFormat[IQM_COLOR+1];
@@ -574,6 +592,9 @@ qboolean R_LoadIQM( model_t *mod, void *buffer, int filesize, const char *mod_na
 	size = sizeof(iqmData_t);
 	if( header->num_meshes ) {
 		size += header->num_meshes * sizeof( srfIQModel_t ); // surfaces
+#ifdef USE_VULKAN
+		size += R_IQMStencilBytes( header->num_triangles );
+#endif
 		size += header->num_triangles * 3 * sizeof(int);	// triangles
 		size += header->num_vertexes * 3 * sizeof(float);	// positions
 		size += header->num_vertexes * 2 * sizeof(float);	// texcoords
@@ -605,7 +626,7 @@ qboolean R_LoadIQM( model_t *mod, void *buffer, int filesize, const char *mod_na
 		size += header->num_joints * 12 * sizeof(float);	// inverse bind joint matricies
 	}
 	if( header->num_poses ) {
-		size += header->num_poses * header->num_frames * sizeof(iqmTransform_t); // pose transforms
+		size += (uint64_t)header->num_poses * header->num_frames * sizeof(iqmTransform_t); // pose transforms
 	}
 	if( header->ofs_bounds ) {
 		size += header->num_frames * 6 * sizeof(float);		// model bounds
@@ -613,8 +634,12 @@ qboolean R_LoadIQM( model_t *mod, void *buffer, int filesize, const char *mod_na
 		size += 6 * sizeof(float);							// model bounds
 	}
 
+	if ( size > INT_MAX ) {
+		return qfalse;
+	}
 	mod->type = MOD_IQM;
-	iqmData = (iqmData_t *)ri.Hunk_Alloc( size, h_low );
+	iqmData = (iqmData_t *)ri.Hunk_Alloc( (int)size, h_low );
+	mod->dataSize = (int)size;
 	mod->modelData = iqmData;
 
 	// fill header
@@ -630,6 +655,12 @@ qboolean R_LoadIQM( model_t *mod, void *buffer, int filesize, const char *mod_na
 	if( header->num_meshes ) {
 		iqmData->surfaces = (struct srfIQModel_s*)dataPtr;
 		dataPtr += header->num_meshes * sizeof( srfIQModel_t );
+#ifdef USE_VULKAN
+		if ( R_IQMStencilBytes( header->num_triangles ) ) {
+			stencilEdges = (iqmStencilEdge_t *)dataPtr;
+			dataPtr += R_IQMStencilBytes( header->num_triangles );
+		}
+#endif
 
 		iqmData->triangles = (int*)dataPtr;
 		dataPtr += header->num_triangles * 3 * sizeof(int);		// triangles
@@ -722,7 +753,6 @@ qboolean R_LoadIQM( model_t *mod, void *buffer, int filesize, const char *mod_na
 			iqmData->triangles[3*i+1] = triangle->vertex[1];
 			iqmData->triangles[3*i+2] = triangle->vertex[2];
 		}
-
 		// copy vertexarrays and indexes
 		vertexarray = (iqmVertexArray_t *)((byte *)header + header->ofs_vertexarrays);
 		for( i = 0; i < header->num_vertexarrays; i++, vertexarray++ ) {
@@ -829,6 +859,10 @@ qboolean R_LoadIQM( model_t *mod, void *buffer, int filesize, const char *mod_na
 				}
 			}
 		}
+#ifdef USE_VULKAN
+		// Vertex positions and the section-local blend IDs are now complete.
+		R_BuildIQMStencilEdges( iqmData, stencilEdges, allocateInfluences && r_stencilSeams->integer );
+#endif
 	}
 
 	if( header->num_joints )
@@ -986,6 +1020,10 @@ static qboolean R_IQMModelBounds( const iqmData_t *data, const trRefEntity_t *en
 	return qtrue;
 }
 
+#ifdef USE_PMLIGHT
+#include "../renderercommon/tr_csm_iqm_view.h"
+#endif
+
 /*
 =============
 R_CullIQM
@@ -1076,7 +1114,7 @@ void R_AddIQMSurfaces( trRefEntity_t *ent,
 	int			i, j;
 	qboolean		personalModel;
 	qboolean		personalShadowCaster;
-	int			cull;
+	int			cull = CULL_CLIP;
 	int			fogNum = 0;
 	shader_t		*shader;
 	const skin_t			*skin;
@@ -1144,13 +1182,22 @@ void R_AddIQMSurfaces( trRefEntity_t *ent,
 		//
 		cull = R_CullIQM( data, ent );
 		if ( cull == CULL_OUT ) {
-			return;
+#ifdef USE_PMLIGHT
+			if ( R_IQMSunShadowInView( data, ent ) ) {
+				// Reuse the depth-only submission path. No main, lighting or receiver draw.
+				personalModel = qtrue;
+				personalShadowCaster = qtrue;
+			} else
+#endif
+			{
+				return;
+			}
 		}
 
 		//
 		// set up lighting now that we know we aren't culled
 		//
-		if ( !personalModel || r_shadows->integer > 1 ) {
+		if ( cull != CULL_OUT && ( !personalModel || r_shadows->integer > 1 ) ) {
 			R_SetupEntityLighting( &tr.refdef, ent );
 		}
 
@@ -1308,23 +1355,19 @@ static void ComputePoseMats( iqmData_t *data, int frame, int oldframe,
 	}
 }
 
-/*
-=================
-RB_AddIQMSurfaces
+#include "../renderercommon/tr_iqm_skin.h"
 
-Compute vertices for this model surface
-=================
-*/
 void RB_IQMSurfaceAnim( const surfaceType_t *surface ) {
 	srfIQModel_t	*surf = (srfIQModel_t *)surface;
 	iqmData_t	*data = surf->data;
-	float		poseMats[IQM_MAX_JOINTS * 12];
-	// backend-only scratch, kept off the stack: at the current batch size these
-	// two would claim over 160K of stack per call
-	static float	influenceVtxMat[SHADER_MAX_VERTEXES * 12];
-	static float	influenceNrmMat[SHADER_MAX_VERTEXES * 9];
-	int		i;
-
+	const float *poseMats;
+#ifdef USE_PMLIGHT
+	// VK_CSMShadowPass only binds TESS_XYZ and the index buffer.
+	const qboolean positionOnly = tess.csmShadowPass || ( tess.shader == tr.shadowShader && r_stencilIQM->integer );
+	iqmSkin_t *skin = NULL;
+#else
+	const qboolean positionOnly = qfalse;
+#endif
 	float		*xyz;
 	float		*normal;
 	float		*texCoords;
@@ -1342,6 +1385,14 @@ void RB_IQMSurfaceAnim( const surfaceType_t *surface ) {
 	glIndex_t	*ptr;
 	glIndex_t	base;
 
+#ifdef USE_PMLIGHT
+	if ( rb_skinUsed && RB_IQMOutsideCamera( surf ) ) {
+		return;
+	}
+	if ( tess.dlightPass && rb_skinUsed && RB_IQMOutsideLight( surf, tess.light ) ) {
+		return;
+	}
+#endif
 	RB_CHECKOVERFLOW( surf->num_vertexes, surf->num_triangles * 3 );
 
 	xyz = &data->positions[surf->first_vertex * 3];
@@ -1359,176 +1410,76 @@ void RB_IQMSurfaceAnim( const surfaceType_t *surface ) {
 	outTexCoord = &tess.texCoords[0][tess.numVertexes][0];
 	outColor = &tess.vertexColors[tess.numVertexes];
 
+#ifdef USE_PMLIGHT
+	if ( data->num_poses && ( rb_skinUsed || ( tr.csm.enabled && r_csmFastPath->integer ) ) ) {
+		skin = RB_FindIQMSkin( backEnd.currentEntity, surf, qfalse );
+		if ( skin ) {
+			if ( rb_stencilProfile ) rb_stencilProfile->hits++;
+			Com_Memcpy( outXYZ, rb_skinXYZ + skin->start, surf->num_vertexes * sizeof( vec4_t ) );
+			if ( !positionOnly ) {
+				Com_Memcpy( outNormal, rb_skinNormals + skin->start, surf->num_vertexes * sizeof( vec4_t ) );
+			}
+			goto attributes;
+		}
+		if ( !positionOnly && tr.csm.enabled ) {
+			skin = RB_FindIQMSkin( backEnd.currentEntity, surf, qtrue );
+		}
+	}
+#endif
+
 	if ( data->num_poses > 0 ) {
-		// compute interpolated joint matrices
-		ComputePoseMats( data, frame, oldframe, backlerp, data->num_poses, poseMats );
-		if ( backEnd.currentEntity->iqmCorrections && data->num_poses == backEnd.currentEntity->iqmCorrectionJoints ) {
-			for ( i = 0; i < data->num_poses; ++i ) {
-				float corrected[12];
-				Matrix34Multiply(backEnd.currentEntity->iqmCorrections + 12*i, poseMats + 12*i, corrected);
-				Com_Memcpy(poseMats + 12*i, corrected, sizeof(corrected));
-			}
+		const int64_t start = rb_stencilProfile ? ri.Microseconds() : 0;
+		poseMats = RB_IQMPose( data, frame, oldframe, backlerp );
+
+		RB_SkinSection( surf, poseMats, outXYZ, outNormal, positionOnly, &rb_skinScratch );
+		if ( rb_stencilProfile ) {
+			rb_stencilProfile->inlineUs += ri.Microseconds() - start;
+			rb_stencilProfile->misses++;
 		}
 
-		// compute vertex blend influence matricies
-		for( i = 0; i < surf->num_influences; i++ ) {
-			int influence = surf->first_influence + i;
-			float *vtxMat = &influenceVtxMat[12*i];
-			float *nrmMat = &influenceNrmMat[9*i];
-			int	j;
-			float	blendWeights[4];
-
-			if ( data->blendWeightsType == IQM_FLOAT ) {
-				blendWeights[0] = data->influenceBlendWeights.f[4*influence + 0];
-				blendWeights[1] = data->influenceBlendWeights.f[4*influence + 1];
-				blendWeights[2] = data->influenceBlendWeights.f[4*influence + 2];
-				blendWeights[3] = data->influenceBlendWeights.f[4*influence + 3];
-			} else {
-				blendWeights[0] = (float)data->influenceBlendWeights.b[4*influence + 0] / 255.0f;
-				blendWeights[1] = (float)data->influenceBlendWeights.b[4*influence + 1] / 255.0f;
-				blendWeights[2] = (float)data->influenceBlendWeights.b[4*influence + 2] / 255.0f;
-				blendWeights[3] = (float)data->influenceBlendWeights.b[4*influence + 3] / 255.0f;
-			}
-
-			if ( blendWeights[0] <= 0.0f ) {
-				// no blend joint, use identity matrix.
-				vtxMat[0] = identityMatrix[0];
-				vtxMat[1] = identityMatrix[1];
-				vtxMat[2] = identityMatrix[2];
-				vtxMat[3] = identityMatrix[3];
-				vtxMat[4] = identityMatrix[4];
-				vtxMat[5] = identityMatrix[5];
-				vtxMat[6] = identityMatrix[6];
-				vtxMat[7] = identityMatrix[7];
-				vtxMat[8] = identityMatrix[8];
-				vtxMat[9] = identityMatrix[9];
-				vtxMat[10] = identityMatrix[10];
-				vtxMat[11] = identityMatrix[11];
-			} else {
-				// compute the vertex matrix by blending the up to
-				// four blend weights
-				vtxMat[0] = blendWeights[0] * poseMats[12 * data->influenceBlendIndexes[4*influence + 0] + 0];
-				vtxMat[1] = blendWeights[0] * poseMats[12 * data->influenceBlendIndexes[4*influence + 0] + 1];
-				vtxMat[2] = blendWeights[0] * poseMats[12 * data->influenceBlendIndexes[4*influence + 0] + 2];
-				vtxMat[3] = blendWeights[0] * poseMats[12 * data->influenceBlendIndexes[4*influence + 0] + 3];
-				vtxMat[4] = blendWeights[0] * poseMats[12 * data->influenceBlendIndexes[4*influence + 0] + 4];
-				vtxMat[5] = blendWeights[0] * poseMats[12 * data->influenceBlendIndexes[4*influence + 0] + 5];
-				vtxMat[6] = blendWeights[0] * poseMats[12 * data->influenceBlendIndexes[4*influence + 0] + 6];
-				vtxMat[7] = blendWeights[0] * poseMats[12 * data->influenceBlendIndexes[4*influence + 0] + 7];
-				vtxMat[8] = blendWeights[0] * poseMats[12 * data->influenceBlendIndexes[4*influence + 0] + 8];
-				vtxMat[9] = blendWeights[0] * poseMats[12 * data->influenceBlendIndexes[4*influence + 0] + 9];
-				vtxMat[10] = blendWeights[0] * poseMats[12 * data->influenceBlendIndexes[4*influence + 0] + 10];
-				vtxMat[11] = blendWeights[0] * poseMats[12 * data->influenceBlendIndexes[4*influence + 0] + 11];
-
-				for ( j = 1; j < ARRAY_LEN( blendWeights ); j++ ) {
-					if ( blendWeights[j] <= 0.0f ) {
-						break;
-					}
-
-					vtxMat[0] += blendWeights[j] * poseMats[12 * data->influenceBlendIndexes[4*influence + j] + 0];
-					vtxMat[1] += blendWeights[j] * poseMats[12 * data->influenceBlendIndexes[4*influence + j] + 1];
-					vtxMat[2] += blendWeights[j] * poseMats[12 * data->influenceBlendIndexes[4*influence + j] + 2];
-					vtxMat[3] += blendWeights[j] * poseMats[12 * data->influenceBlendIndexes[4*influence + j] + 3];
-					vtxMat[4] += blendWeights[j] * poseMats[12 * data->influenceBlendIndexes[4*influence + j] + 4];
-					vtxMat[5] += blendWeights[j] * poseMats[12 * data->influenceBlendIndexes[4*influence + j] + 5];
-					vtxMat[6] += blendWeights[j] * poseMats[12 * data->influenceBlendIndexes[4*influence + j] + 6];
-					vtxMat[7] += blendWeights[j] * poseMats[12 * data->influenceBlendIndexes[4*influence + j] + 7];
-					vtxMat[8] += blendWeights[j] * poseMats[12 * data->influenceBlendIndexes[4*influence + j] + 8];
-					vtxMat[9] += blendWeights[j] * poseMats[12 * data->influenceBlendIndexes[4*influence + j] + 9];
-					vtxMat[10] += blendWeights[j] * poseMats[12 * data->influenceBlendIndexes[4*influence + j] + 10];
-					vtxMat[11] += blendWeights[j] * poseMats[12 * data->influenceBlendIndexes[4*influence + j] + 11];
-				}
-			}
-
-			// compute the normal matrix as transpose of the adjoint
-			// of the vertex matrix
-			nrmMat[ 0] = vtxMat[ 5]*vtxMat[10] - vtxMat[ 6]*vtxMat[ 9];
-			nrmMat[ 1] = vtxMat[ 6]*vtxMat[ 8] - vtxMat[ 4]*vtxMat[10];
-			nrmMat[ 2] = vtxMat[ 4]*vtxMat[ 9] - vtxMat[ 5]*vtxMat[ 8];
-			nrmMat[ 3] = vtxMat[ 2]*vtxMat[ 9] - vtxMat[ 1]*vtxMat[10];
-			nrmMat[ 4] = vtxMat[ 0]*vtxMat[10] - vtxMat[ 2]*vtxMat[ 8];
-			nrmMat[ 5] = vtxMat[ 1]*vtxMat[ 8] - vtxMat[ 0]*vtxMat[ 9];
-			nrmMat[ 6] = vtxMat[ 1]*vtxMat[ 6] - vtxMat[ 2]*vtxMat[ 5];
-			nrmMat[ 7] = vtxMat[ 2]*vtxMat[ 4] - vtxMat[ 0]*vtxMat[ 6];
-			nrmMat[ 8] = vtxMat[ 0]*vtxMat[ 5] - vtxMat[ 1]*vtxMat[ 4];
-		}
-
-		// transform vertexes and fill other data
-		for( i = 0; i < surf->num_vertexes;
-		     i++, xyz+=3, normal+=3, texCoords+=2,
-		     outXYZ++, outNormal++, outTexCoord+=2 ) {
-			int influence = data->influences[surf->first_vertex + i] - surf->first_influence;
-			float *vtxMat = &influenceVtxMat[12*influence];
-			float *nrmMat = &influenceNrmMat[9*influence];
-
-			outTexCoord[0] = texCoords[0];
-			outTexCoord[1] = texCoords[1];
-
-			(*outXYZ)[0] =
-				vtxMat[ 0] * xyz[0] +
-				vtxMat[ 1] * xyz[1] +
-				vtxMat[ 2] * xyz[2] +
-				vtxMat[ 3];
-			(*outXYZ)[1] =
-				vtxMat[ 4] * xyz[0] +
-				vtxMat[ 5] * xyz[1] +
-				vtxMat[ 6] * xyz[2] +
-				vtxMat[ 7];
-			(*outXYZ)[2] =
-				vtxMat[ 8] * xyz[0] +
-				vtxMat[ 9] * xyz[1] +
-				vtxMat[10] * xyz[2] +
-				vtxMat[11];
-
-			(*outNormal)[0] =
-				nrmMat[ 0] * normal[0] +
-				nrmMat[ 1] * normal[1] +
-				nrmMat[ 2] * normal[2];
-			(*outNormal)[1] =
-				nrmMat[ 3] * normal[0] +
-				nrmMat[ 4] * normal[1] +
-				nrmMat[ 5] * normal[2];
-			(*outNormal)[2] =
-				nrmMat[ 6] * normal[0] +
-				nrmMat[ 7] * normal[1] +
-				nrmMat[ 8] * normal[2];
-		}
 	} else {
-		// copy vertexes and fill other data
-		for( i = 0; i < surf->num_vertexes;
-			i++, xyz+=3, normal+=3, texCoords+=2,
-			outXYZ++, outNormal++, outTexCoord+=2 ) {
-			outTexCoord[0] = texCoords[0];
-			outTexCoord[1] = texCoords[1];
-
-			(*outXYZ)[0] = xyz[0];
-			(*outXYZ)[1] = xyz[1];
-			(*outXYZ)[2] = xyz[2];
-
-			(*outNormal)[0] = normal[0];
-			(*outNormal)[1] = normal[1];
-			(*outNormal)[2] = normal[2];
+		RB_CopyRigidIQM( outXYZ, xyz, surf->num_vertexes );
+		if ( !positionOnly ) {
+			RB_CopyRigidIQM( outNormal, normal, surf->num_vertexes );
 		}
 	}
 
-	if ( color ) {
-		Com_Memcpy( outColor, color, surf->num_vertexes * sizeof( outColor[0] ) );
-	} else {
-		Com_Memset( outColor, 0, surf->num_vertexes * sizeof( outColor[0] ) );
+#ifdef USE_PMLIGHT
+	if ( skin ) {
+		const size_t bytes = surf->num_vertexes * sizeof( vec4_t );
+		Com_Memcpy( rb_skinXYZ + skin->start, tess.xyz + tess.numVertexes, bytes );
+		Com_Memcpy( rb_skinNormals + skin->start, tess.normal + tess.numVertexes, bytes );
+	}
+attributes:
+	// Opaque shadow draws still need normals for the caster bias. Only
+	// discard UVs and vertex colors when the depth pipeline cannot use them.
+	if ( !positionOnly && ( !RB_UsesDepthOnlyCaster() || tess.shader->numDeforms ) )
+#else
+	if ( !positionOnly )
+#endif
+	{
+		Com_Memcpy( outTexCoord, texCoords, surf->num_vertexes * sizeof( vec2_t ) );
+		if ( color ) {
+			Com_Memcpy( outColor, color, surf->num_vertexes * sizeof( outColor[0] ) );
+		} else {
+			Com_Memset( outColor, 0, surf->num_vertexes * sizeof( outColor[0] ) );
+		}
 	}
 
 	tri = data->triangles + 3 * surf->first_triangle;
 	ptr = &tess.indexes[tess.numIndexes];
 	base = tess.numVertexes;
 
-	for( i = 0; i < surf->num_triangles; i++ ) {
-		*ptr++ = base + (*tri++ - surf->first_vertex);
-		*ptr++ = base + (*tri++ - surf->first_vertex);
-		*ptr++ = base + (*tri++ - surf->first_vertex);
-	}
+	RB_CopyIQMIndexes( ptr, tri, 3 * surf->num_triangles, (int)base - surf->first_vertex );
 
 	tess.numIndexes += 3 * surf->num_triangles;
 	tess.numVertexes += surf->num_vertexes;
+	tess.iqmVertexes += surf->num_vertexes;
+	tess.iqmIndexes += 3 * surf->num_triangles;
+	if ( tess.iqmSections < ARRAY_LEN( tess.iqmOrder ) ) {
+		tess.iqmOrder[tess.iqmSections] = surf;
+	}
+	tess.iqmSections++;
 }
 
 int R_IQMLerpTag( orientation_t *tag, iqmData_t *data,

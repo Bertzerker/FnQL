@@ -877,6 +877,10 @@ void CL_SystemInfoChanged( qboolean onlyGame ) {
 		s = Info_ValueForKey( systemInfo, "sv_referencedPaks" );
 		t = Info_ValueForKey( systemInfo, "sv_referencedPakNames" );
 		FS_PureServerSetReferencedPaks( s, t );
+
+		Q_strncpyz( clc.sv_dlMirrors, Info_ValueForKey( systemInfo, "sv_dlMirrors" ), sizeof( clc.sv_dlMirrors ) );
+		Q_strncpyz( clc.sv_dlManifest, Info_ValueForKey( systemInfo, "sv_dlManifest" ), sizeof( clc.sv_dlManifest ) );
+		Q_strncpyz( clc.sv_referencedPakTimes, Info_ValueForKey( systemInfo, "sv_referencedPakTimes" ), sizeof( clc.sv_referencedPakTimes ) );
 	}
 
 	// scan through all the variables in the systeminfo and locally set cvars to match
@@ -897,6 +901,9 @@ void CL_SystemInfoChanged( qboolean onlyGame ) {
 			continue;
 		}
 		if ( !Q_stricmp( key.data(), "sv_referencedPaks" ) || !Q_stricmp( key.data(), "sv_referencedPakNames" ) ) {
+			continue;
+		}
+		if ( !Q_stricmp( key.data(), "sv_dlMirrors" ) || !Q_stricmp( key.data(), "sv_dlManifest" ) || !Q_stricmp( key.data(), "sv_referencedPakTimes" ) ) {
 			continue;
 		}
 		if ( !Q_stricmp( key.data(), "sv_fnqlClientPaks" ) ) {

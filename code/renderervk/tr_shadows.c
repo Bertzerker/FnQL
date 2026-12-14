@@ -43,7 +43,8 @@ typedef struct {
 	int		facing;
 } edgeDef_t;
 
-#define	MAX_EDGE_DEFS	32
+#include "../renderercommon/tr_iqm_stencil.h"
+#include "../renderercommon/tr_stencil_volume.h"
 
 static	edgeDef_t	edgeDefs[SHADER_MAX_VERTEXES][MAX_EDGE_DEFS];
 static	int			numEdgeDefs[SHADER_MAX_VERTEXES];
@@ -518,7 +519,6 @@ static void R_CalcShadowEdges( void ) {
 	int		c, c2;
 	int		j, k;
 	int		i2;
-	color4ub_t *colors;
 
 	tess.numIndexes = 0;
 
@@ -550,35 +550,11 @@ static void R_CalcShadowEdges( void ) {
 					i = tess.numVertexes;
 					break;
 				}
-#ifdef USE_VULKAN
-				tess.indexes[ tess.numIndexes + 0 ] = i;
-				tess.indexes[ tess.numIndexes + 1 ] = i2;
-				tess.indexes[ tess.numIndexes + 2 ] = i + tess.numVertexes;
-				tess.indexes[ tess.numIndexes + 3 ] = i2;
-				tess.indexes[ tess.numIndexes + 4 ] = i2 + tess.numVertexes;
-				tess.indexes[ tess.numIndexes + 5 ] = i + tess.numVertexes;
-#else
-				tess.indexes[ tess.numIndexes + 0 ] = i;
-				tess.indexes[ tess.numIndexes + 1 ] = i + tess.numVertexes;
-				tess.indexes[ tess.numIndexes + 2 ] = i2;
-				tess.indexes[ tess.numIndexes + 3 ] = i2;
-				tess.indexes[ tess.numIndexes + 4 ] = i + tess.numVertexes;
-				tess.indexes[ tess.numIndexes + 5 ] = i2 + tess.numVertexes;
-#endif
-				tess.numIndexes += 6;
+				R_EmitStencilSide( i, i2 );
 			}
 		}
 	}
 
-#ifdef USE_VULKAN
-	tess.numVertexes *= 2;
-
-	colors = &tess.svars.colors[0][0]; // we need at least 2x SHADER_MAX_VERTEXES there
-
-	for ( i = 0; i < tess.numVertexes; i++ ) {
-		Vector4Set( colors[i].rgba, 50, 50, 50, 255 );
-	}
-#endif
 }
 
 
@@ -595,6 +571,7 @@ triangleFromEdge[ v1 ][ v2 ]
 =================
 */
 void RB_ShadowTessEnd( void ) {
+	qboolean cachedEdges;
 	int		i;
 	int		numTris;
 	vec3_t	lightDir;
@@ -605,6 +582,7 @@ void RB_ShadowTessEnd( void ) {
 #endif
 
 	if ( glConfig.stencilBits < 4 ) {
+		tess.numIndexes = 0;
 		return;
 	}
 
@@ -621,13 +599,20 @@ void RB_ShadowTessEnd( void ) {
 		VectorScale( lightDir, s, lightDir );
 	}
 
-	// project vertexes away from light direction
-	for ( i = 0; i < tess.numVertexes; i++ ) {
-		VectorMA( tess.xyz[i], -512, lightDir, tess.xyz[i+tess.numVertexes] );
+	// Determine the silhouette before extruding its referenced vertices.
+	cachedEdges = R_UseIQMStencilEdges();
+#if defined(_WIN64) && defined(USE_PMLIGHT) && ( defined(RENDERER_GLX) || defined(USE_VULKAN) )
+	if ( cachedEdges && r_stencilEdges->integer >= 2 && RB_EmitPreparedIQMSides( lightDir ) ) {
+		if ( rb_stencilProfile ) {
+			rb_stencilProfile->edgeHits++;
+			rb_stencilProfile->sideHits++;
+		}
+		goto sidesReady;
 	}
-
-	// decide which triangles face the light
-	Com_Memset( numEdgeDefs, 0, tess.numVertexes * sizeof( numEdgeDefs[0] ) );
+#endif
+	if ( !cachedEdges ) {
+		Com_Memset( numEdgeDefs, 0, tess.numVertexes * sizeof( numEdgeDefs[0] ) );
+	}
 
 	numTris = tess.numIndexes / 3;
 	for ( i = 0 ; i < numTris ; i++ ) {
@@ -655,30 +640,46 @@ void RB_ShadowTessEnd( void ) {
 			facing[ i ] = 0;
 		}
 
-		// create the edges
-		R_AddEdgeDef( i1, i2, facing[ i ] );
-		R_AddEdgeDef( i2, i3, facing[ i ] );
-		R_AddEdgeDef( i3, i1, facing[ i ] );
+		if ( !cachedEdges ) {
+			R_AddEdgeDef( i1, i2, facing[ i ] );
+			R_AddEdgeDef( i2, i3, facing[ i ] );
+			R_AddEdgeDef( i3, i1, facing[ i ] );
+		}
 	}
 
-	R_CalcShadowEdges();
+	if ( cachedEdges ) {
+		if ( rb_stencilProfile ) {
+			rb_stencilProfile->edgeHits++;
+		}
+		R_CalcIQMStencilEdges( facing );
+	} else {
+		R_CalcShadowEdges();
+	}
+#if defined(_WIN64) && defined(USE_PMLIGHT) && ( defined(RENDERER_GLX) || defined(USE_VULKAN) )
+sidesReady:
+#endif
+	RB_ProjectStencilVolume( lightDir );
+#ifdef USE_VULKAN
+	tess.numVertexes *= 2;
+#endif
+	if ( !tess.numIndexes ) {
+#ifdef USE_VULKAN
+		tess.numVertexes /= 2;
+#endif
+		return;
+	}
 
 	// draw the silhouette edges
 #ifdef USE_VULKAN
-	GL_Bind( tr.whiteImage );
 
-	// mirrors have the culling order reversed
-	if ( R_ViewPassIsMirror( &backEnd.viewParms ) ) {
-		pipeline[0] = vk.shadow_volume_pipelines[0][1];
-		pipeline[1] = vk.shadow_volume_pipelines[1][1];
-	} else {
-		pipeline[0] = vk.shadow_volume_pipelines[0][0];
-		pipeline[1] = vk.shadow_volume_pipelines[1][0];
-
+	// Preserve the two ordered clamp operations, including mirror culling.
+	{
+		const int compact = vk_bind_stencil_volume();
+		const int mirror = R_ViewPassIsMirror( &backEnd.viewParms ) ? 1 : 0;
+		pipeline[0] = vk.shadow_volume_pipelines[compact][0][mirror];
+		pipeline[1] = vk.shadow_volume_pipelines[compact][1][mirror];
 	}
 	vk_bind_pipeline( pipeline[0] ); // back-sided
-	vk_bind_index();
-	vk_bind_geometry( TESS_XYZ | TESS_RGBA0 );
 	vk_draw_geometry( DEPTH_RANGE_NORMAL, qtrue );
 	vk_bind_pipeline( pipeline[1] ); // front-sided
 	vk_draw_geometry( DEPTH_RANGE_NORMAL, qtrue );
@@ -774,8 +775,10 @@ void RB_ShadowFinish( void ) {
 	{
 		VectorCopy( verts[i], tess.xyz[i] );
 		Vector4Set( tess.svars.colors[0][i].rgba, 153, 153, 153, 255 );
+		tess.svars.texcoords[0][i][0] = tess.svars.texcoords[0][i][1] = 0.0f;
 	}
 
+	tess.svars.texcoordPtr[0] = tess.svars.texcoords[0];
 	tess.numVertexes = 4;
 
 	Com_Memcpy( tmp, vk_world.modelview_transform, 64 );
@@ -790,7 +793,7 @@ void RB_ShadowFinish( void ) {
 
 	vk_update_mvp( NULL );
 
-	vk_bind_geometry( TESS_XYZ | TESS_RGBA0 /*| TESS_ST0 */ );
+	vk_bind_geometry( TESS_XYZ | TESS_RGBA0 | TESS_ST0 );
 	vk_draw_geometry( DEPTH_RANGE_NORMAL, qfalse );
 
 	Com_Memcpy( vk_world.modelview_transform, tmp, 64 );

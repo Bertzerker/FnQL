@@ -2,6 +2,20 @@
 #include "glx_material_key.h"
 #include "glx_stream_logic.h"
 
+#include <stdint.h>
+// With cascaded shadows, ten visible players can require more than 16 MiB
+// of transient IQM data. Leave 20 MiB per slot after the resident half fills
+// so a camera turn does not force synchronous submission on the next frame.
+#if INTPTR_MAX > INT32_MAX
+#define TR_VERTEX_CACHE_BYTES (40u * 1024u * 1024u)
+#else
+#define TR_VERTEX_CACHE_BYTES (32u * 1024u * 1024u)
+#endif
+// Even short UV or index streams can otherwise force a GL update per pass.
+#define TR_VERTEX_CACHE_MIN 4u
+#include "../renderercommon/tr_vertex_cache.h"
+#include "../qcommon/qfiles.h"
+#include <new>
 #include <cstdio>
 #include <cstring>
 
@@ -782,11 +796,29 @@ static qboolean GLX_Stream_PrepareRange( StreamState *state, size_t bytes, size_
 	return qtrue;
 }
 
+#include "glx_iqm_cache.inc"
+
 void GLX_Stream_RegisterCvars( StreamState *state )
 {
 	if ( !state ) {
 		return;
 	}
+
+	r_glxAsyncSubmit = RI().Cvar_Get( "r_glxAsyncSubmit", "2", CVAR_TEMP );
+	MakeCvarInstant( r_glxAsyncSubmit );
+	RI().Cvar_CheckRange( r_glxAsyncSubmit, "0", "2", CV_INTEGER );
+	RI().Cvar_SetDescription( r_glxAsyncSubmit,
+		"GLx IQM submission: 0 original, 1 skip ignored frame error polls, 2 also let GL order unmapped IQM uploads." );
+	r_glxIQMUpload = RI().Cvar_Get( "r_glxIQMUpload", "1", CVAR_TEMP );
+	MakeCvarInstant( r_glxIQMUpload );
+	RI().Cvar_CheckRange( r_glxIQMUpload, "0", "1", CV_INTEGER );
+	RI().Cvar_SetDescription( r_glxIQMUpload,
+		"Reuse small IQM attributes and index lists with the existing byte-checked GPU cache." );
+	r_glxIQMCache = RI().Cvar_Get( "r_glxIQMCache", "1", CVAR_ARCHIVE_ND );
+	MakeCvarInstant( r_glxIQMCache );
+	RI().Cvar_CheckRange( r_glxIQMCache, "0", "1", CV_INTEGER );
+	RI().Cvar_SetDescription( r_glxIQMCache,
+		"Reuse IQM vertex and index buffers across light and shadow passes when the persistent stream is available." );
 
 	state->r_glxStreamMode = RI().Cvar_Get( "r_glxStreamMode", "auto", CVAR_ARCHIVE_ND | CVAR_DEVELOPER );
 	MakeCvarInstant( state->r_glxStreamMode );
@@ -881,6 +913,7 @@ void GLX_Stream_UpdateCvars( StreamState *state, const Capabilities &caps )
 		return;
 	}
 
+	GLX_IQMShutdown();
 	GLX_Stream_DeleteBuffer( state );
 	GLX_Stream_ConfigureRuntime( state, caps, qfalse );
 }
@@ -891,6 +924,7 @@ void GLX_Stream_Shutdown( StreamState *state )
 		return;
 	}
 
+	GLX_IQMShutdown();
 	GLX_Stream_DeleteBuffer( state );
 	s_fns = {};
 
@@ -907,6 +941,7 @@ void GLX_Stream_FrameComplete( StreamState *state )
 		return;
 	}
 
+	GLX_IQMFrameComplete();
 	if ( state->syncReady && state->frameTouched && GLX_Stream_StrategyNeedsFrameFence( state ) ) {
 		if ( state->frameSync ) {
 			state->syncFenceSkips++;

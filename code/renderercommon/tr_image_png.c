@@ -21,6 +21,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
 #include "../qcommon/q_shared.h"
 #include "../renderercommon/tr_public.h"
+#include "tr_vector.h"
 #include "../qcommon/puff.h"
 
 // we could limit the png size to a lower value here
@@ -82,6 +83,7 @@ typedef uint32_t PNG_ChunkCRC;
 #define PNG_ChunkType_IDAT MAKE_CHUNKTYPE('I', 'D', 'A', 'T')
 #define PNG_ChunkType_IEND MAKE_CHUNKTYPE('I', 'E', 'N', 'D')
 #define PNG_ChunkType_tRNS MAKE_CHUNKTYPE('t', 'R', 'N', 'S')
+#define PNG_ChunkType_tEXt MAKE_CHUNKTYPE('t', 'E', 'X', 't')
 
 /*
  *  Per specification the first chunk after the signature SHALL be IHDR.
@@ -261,6 +263,7 @@ static struct BufferedFile *ReadBufferedFile(const char *name)
 
 	if(!(BF->Buffer && (BF->Length > 0)))
 	{
+		if(BF->Buffer) ri.FS_FreeFile(BF->Buffer);
 		ri.Free(BF);
 
 		return(NULL);
@@ -1957,7 +1960,66 @@ static qboolean DecodeImageInterlaced(struct PNG_Chunk_IHDR *IHDR,
  *  The PNG loader
  */
 
+qboolean R_VectorCheckCachedPNGTag( const byte *data, int len,
+	int expectW, int expectH, const char *expectTag ) {
+	int pos = 8;
+	qboolean gotIHDR = qfalse;
+	qboolean gotTag = qfalse;
+	qboolean gotData = qfalse;
+	size_t tagLen = expectTag ? strlen( expectTag ) : 0;
+
+	if ( !data || len < 33 ) {
+		return qfalse;
+	}
+	if ( memcmp( data, "\x89PNG\r\n\x1a\n", 8 ) != 0 ) {
+		return qfalse;
+	}
+
+	while ( pos <= len - 12 ) {
+		uint32_t chunkLen = ( (uint32_t)data[pos] << 24 ) |
+			( (uint32_t)data[pos + 1] << 16 ) |
+			( (uint32_t)data[pos + 2] << 8 ) |
+			(uint32_t)data[pos + 3];
+		const uint8_t *ctype = data + pos + 4;
+		if ( chunkLen > (uint32_t)( len - pos - 12 ) ) {
+			return qfalse;
+		}
+		if ( memcmp( ctype, "IHDR", 4 ) == 0 && chunkLen >= 8 ) {
+			const uint8_t *ih = data + pos + 8;
+			uint32_t w = ( (uint32_t)ih[0] << 24 ) | ( (uint32_t)ih[1] << 16 ) |
+				( (uint32_t)ih[2] << 8 ) | (uint32_t)ih[3];
+			uint32_t h = ( (uint32_t)ih[4] << 24 ) | ( (uint32_t)ih[5] << 16 ) |
+				( (uint32_t)ih[6] << 8 ) | (uint32_t)ih[7];
+			if ( (int)w != expectW || (int)h != expectH ) {
+				return qfalse;
+			}
+			gotIHDR = qtrue;
+		} else if ( memcmp( ctype, "tEXt", 4 ) == 0 && expectTag ) {
+			const uint8_t *td = data + pos + 8;
+			const char kw[] = "fnql_svg";
+			size_t kwLen = sizeof( kw ) - 1;
+			if ( chunkLen == (uint32_t)( kwLen + 1 + tagLen ) &&
+				memcmp( td, kw, kwLen ) == 0 && td[kwLen] == '\0' &&
+				memcmp( td + kwLen + 1, expectTag, tagLen ) == 0 ) {
+				gotTag = qtrue;
+			}
+		} else if ( memcmp( ctype, "IDAT", 4 ) == 0 && chunkLen ) {
+			gotData = qtrue;
+		} else if ( memcmp( ctype, "IEND", 4 ) == 0 ) {
+			return gotIHDR && gotTag && gotData && !chunkLen;
+		}
+		pos += 12 + (int)chunkLen;
+	}
+	return qfalse;
+}
+
 void R_LoadPNG(const char *name, byte **pic, int *width, int *height)
+{
+	R_LoadTaggedPNG(name, pic, width, height, 0, 0, NULL);
+}
+
+void R_LoadTaggedPNG( const char *name, byte **pic, int *width, int *height,
+	int expectW, int expectH, const char *expectTag )
 {
 	struct BufferedFile *ThePNG;
 	byte *OutBuffer;
@@ -2027,6 +2089,11 @@ void R_LoadPNG(const char *name, byte **pic, int *width, int *height)
 	 *  Read the signature of the file.
 	 */
 
+	if ( expectTag && !R_VectorCheckCachedPNGTag( ThePNG->Buffer, ThePNG->Length,
+			expectW, expectH, expectTag ) ) {
+		CloseBufferedFile( ThePNG );
+		return;
+	}
 	Signature = BufferedFileRead(ThePNG, PNG_Signature_Size);
 	if(!Signature)
 	{
@@ -2628,14 +2695,19 @@ static uint8_t *R_PNG_WriteChunk( uint8_t *out, uint32_t type, const uint8_t *da
 	return out;
 }
 
-void R_SavePNG( const char *name, int width, int height, const byte *pic, int padlen )
+static qboolean R_SavePNGCommon( const char *name, int width, int height, const byte *pic,
+	int padlen, int components, uint8_t colourType, qboolean flipVertical,
+	const uint8_t *textData, uint32_t textLen )
 {
-	const size_t rowBytes = (size_t)width * 3;
+	const size_t rowBytes = (size_t)width * (size_t)components;
 	const size_t rawBytes = ( rowBytes + 1 ) * (size_t)height;
 	const size_t numBlocks = ( rawBytes + 65534 ) / 65535;
 	const size_t idatBytes = 2 + rawBytes + numBlocks * 5 + 4;
+	const size_t textChunkBytes = ( textData && textLen > 0 )
+		? ( PNG_ChunkHeader_Size + (size_t)textLen + PNG_ChunkCRC_Size ) : 0;
 	const size_t pngBytes = PNG_Signature_Size
 		+ PNG_ChunkHeader_Size + PNG_Chunk_IHDR_Size + PNG_ChunkCRC_Size
+		+ textChunkBytes
 		+ PNG_ChunkHeader_Size + idatBytes + PNG_ChunkCRC_Size
 		+ PNG_ChunkHeader_Size + PNG_ChunkCRC_Size;
 	uint8_t ihdr[ PNG_Chunk_IHDR_Size ];
@@ -2653,23 +2725,24 @@ void R_SavePNG( const char *name, int width, int height, const byte *pic, int pa
 
 	if ( !name || !name[0] || !pic || width <= 0 || height <= 0 )
 	{
-		return;
+		return qfalse;
 	}
 
 	if ( rawBytes > 0xFFFFFFFFu || idatBytes > 0xFFFFFFFFu || pngBytes > INT_MAX )
 	{
-		ri.Printf( PRINT_WARNING, "WARNING: screenshot PNG is too large to save safely.\n" );
-		return;
+		ri.Printf( PRINT_WARNING, "WARNING: PNG output %s is too large to save safely.\n", name );
+		return qfalse;
 	}
 
 	raw = ri.Hunk_AllocateTempMemory( rawBytes );
 	idat = ri.Hunk_AllocateTempMemory( idatBytes );
 	png = ri.Hunk_AllocateTempMemory( pngBytes );
-	srcStride = rowBytes + padlen;
+	srcStride = rowBytes + (size_t)padlen;
 
 	for ( y = 0; y < (size_t)height; y++ )
 	{
-		const uint8_t *src = pic + ( (size_t)height - 1 - y ) * srcStride;
+		size_t srcY = flipVertical ? ( (size_t)height - 1 - y ) : y;
+		const uint8_t *src = pic + srcY * srcStride;
 
 		raw[ rawPos++ ] = PNG_FilterType_None;
 		memcpy( raw + rawPos, src, rowBytes );
@@ -2703,7 +2776,7 @@ void R_SavePNG( const char *name, int width, int height, const byte *pic, int pa
 	R_PNG_WriteUInt32BE( ihdr + 0, (uint32_t)width );
 	R_PNG_WriteUInt32BE( ihdr + 4, (uint32_t)height );
 	ihdr[8] = PNG_BitDepth_8;
-	ihdr[9] = PNG_ColourType_True;
+	ihdr[9] = colourType;
 	ihdr[10] = PNG_CompressionMethod_0;
 	ihdr[11] = PNG_FilterMethod_0;
 	ihdr[12] = PNG_InterlaceMethod_NonInterlaced;
@@ -2711,6 +2784,10 @@ void R_SavePNG( const char *name, int width, int height, const byte *pic, int pa
 	memcpy( png, PNG_Signature, PNG_Signature_Size );
 	out = png + PNG_Signature_Size;
 	out = R_PNG_WriteChunk( out, PNG_ChunkType_IHDR, ihdr, PNG_Chunk_IHDR_Size );
+	if ( textData && textLen > 0 )
+	{
+		out = R_PNG_WriteChunk( out, PNG_ChunkType_tEXt, textData, textLen );
+	}
 	out = R_PNG_WriteChunk( out, PNG_ChunkType_IDAT, idat, (uint32_t)idatBytes );
 	out = R_PNG_WriteChunk( out, PNG_ChunkType_IEND, NULL, 0 );
 
@@ -2719,4 +2796,35 @@ void R_SavePNG( const char *name, int width, int height, const byte *pic, int pa
 	ri.Hunk_FreeTempMemory( png );
 	ri.Hunk_FreeTempMemory( idat );
 	ri.Hunk_FreeTempMemory( raw );
+	return qtrue;
+}
+
+void R_SavePNG( const char *name, int width, int height, const byte *pic, int padlen )
+{
+	R_SavePNGCommon( name, width, height, pic, padlen,
+		PNG_NumColourComponents_True, PNG_ColourType_True, qtrue, NULL, 0 );
+}
+
+qboolean R_SavePNGRGBA( const char *name, int width, int height, const byte *rgba,
+	const char *keyword, const char *text )
+{
+	uint8_t textBuf[ 128 ];
+	uint32_t textLen = 0;
+
+	if ( keyword && keyword[0] && text )
+	{
+		size_t kwLen = strlen( keyword );
+		size_t valLen = strlen( text );
+		if ( kwLen + 1 + valLen <= sizeof( textBuf ) )
+		{
+			memcpy( textBuf, keyword, kwLen );
+			textBuf[ kwLen ] = '\0';
+			memcpy( textBuf + kwLen + 1, text, valLen );
+			textLen = (uint32_t)( kwLen + 1 + valLen );
+		}
+	}
+
+	return R_SavePNGCommon( name, width, height, rgba, 0,
+		PNG_NumColourComponents_TrueAlpha, PNG_ColourType_TrueAlpha, qfalse,
+		textLen ? textBuf : NULL, textLen );
 }

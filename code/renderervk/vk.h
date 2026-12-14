@@ -33,7 +33,7 @@
 #endif
 //#define MIN_IMAGE_ALIGN (128*1024)
 #define VK_NUM_MENU_BLUR_IMAGES 3
-#define MAX_ATTACHMENTS_IN_POOL (13+VK_NUM_MENU_BLUR_IMAGES+VK_NUM_BLOOM_PASSES*2) // depth + depth fade + shadow atlases + main/motion/liquid resolves + msaa + screenmap color/msaa/depth + capture + bloom extract/blur pairs + menu soft-focus pyramid
+#define MAX_ATTACHMENTS_IN_POOL (14+VK_NUM_MENU_BLUR_IMAGES+VK_NUM_BLOOM_PASSES*2) // depth + depth fade + shadow atlases + static sun depth + main/motion/liquid resolves + msaa + screenmap color/msaa/depth + capture + bloom extract/blur pairs + menu soft-focus pyramid
 #define VK_MAX_FRAME_TIMESTAMPS 64
 #define VK_PIPELINE_CACHE_MAX_BYTES (32 * 1024 * 1024)
 
@@ -201,6 +201,7 @@ typedef struct {
 	int abs_light;
 	int allow_discard;
 	int acff; // none, rgb, rgba, alpha
+	qboolean compact_caster_xyz; // Depth/stencil pipeline key, vec3 rather than vec4 stride.
 	struct {
 		byte rgb;
 		byte alpha;
@@ -270,7 +271,7 @@ typedef struct vkUniform_s {
 	vec4_t csmInvExtents;		// fragment: xyz inverse light extents, w receiver bias
 	vec4_t csmSplitAtlas;		// fragment: split near/far, atlas u offset/scale
 	vec4_t csmShadowColor;		// fragment: rgb strength, w reversed-depth flag
-	vec4_t csmView;				// vertex: view forward + distance offset
+	vec4_t csmView;				// fragment: world-space eye position for radial splits
 } vkUniform_t;
 
 #define TESS_XYZ   (1)
@@ -306,6 +307,10 @@ void vk_release_resources( void );
 
 void vk_wait_idle( void );
 void vk_queue_wait_idle( void );
+typedef enum {
+	VK_GEO_CSM, VK_GEO_POINT, VK_GEO_SPOT, VK_GEO_RECEIVER, VK_GEO_LIGHT, VK_GEO_COUNT
+} vk_geometry_pass_t;
+uint32_t vk_geometry_bytes( void );
 
 //
 // Resources allocation.
@@ -335,6 +340,7 @@ void vk_clear_color( const vec4_t color );
 void vk_clear_depth( qboolean clear_stencil );
 void vk_clear_depth_force( qboolean clear_stencil );
 void vk_begin_frame( void );
+void vk_light_timestamp( const char *name );
 void vk_end_frame( void );
 qboolean vk_depth_fade_supported( void );
 qboolean vk_depth_fade_available( void );
@@ -359,7 +365,10 @@ uint32_t vk_spot_shadow_atlas_generation( void );
 VkDescriptorSet vk_spot_shadow_descriptor( void );
 qboolean vk_csm_shadow_atlas_available( void );
 qboolean vk_csm_shadow_atlas_ready( void );
-qboolean vk_begin_csm_shadow_render_pass( void );
+qboolean vk_begin_csm_shadow_render_pass( qboolean updateWorld, qboolean useWorld );
+qboolean vk_csm_world_available( void );
+void vk_load_csm_world( void );
+void vk_clear_csm_tile( int index );
 void vk_end_csm_shadow_render_pass( void );
 void vk_mark_csm_shadow_atlas_rendered( void );
 int vk_csm_shadow_atlas_width( void );
@@ -375,6 +384,9 @@ void vk_begin_main_render_pass_load( void );
 
 void vk_bind_pipeline( uint32_t pipeline );
 void vk_bind_index( void );
+void vk_rebind_shadow_xyz( VkBuffer buffer, VkDeviceSize offset );
+void vk_bind_compact_caster_xyz( void );
+qboolean vk_bind_stencil_volume( void );
 void vk_bind_index_ext( const int numIndexes, const uint32_t*indexes );
 void vk_bind_geometry( uint32_t flags );
 void vk_bind_lighting( int stage, int bundle );
@@ -391,6 +403,7 @@ qboolean vk_motion_blur( void );
 qboolean vk_capture_liquid_scene( void );
 void vk_get_liquid_mvp( float *mvp );
 void vk_draw_world_cel_outline( void );
+void vk_draw_ssao( void );
 void vk_draw_global_fog( void );
 qboolean vk_draw_underwater( void );
 
@@ -436,10 +449,16 @@ const vbo_record_stats_t *VBO_GetRecordStats( void );
 typedef struct vk_tess_s {
 	VkCommandPool command_pool;
 	VkCommandBuffer command_buffer;
+	VkCommandBuffer geometry_commands;
 	VkQueryPool timestamp_query_pool;
 	uint32_t timestamp_query_count;
 	qboolean timestamp_query_valid;
 	char timestamp_query_names[ VK_MAX_FRAME_TIMESTAMPS ][32];
+	int64_t fence_usec, acquire_usec, submit_usec, present_usec;
+	uint32_t iqm_index_bytes, iqm_uv_bytes, iqm_new_bytes;
+	uint32_t compact_caster_batches, compact_caster_iqm, compact_caster_saved;
+	uint32_t vertex_new_bytes;
+	uint32_t pass_bytes[VK_GEO_COUNT];
 
 	VkSemaphore image_acquired;
 	uint32_t	swapchain_image_index;
@@ -451,11 +470,13 @@ typedef struct vk_tess_s {
 	qboolean waitForFence;
 
 	VkBuffer vertex_buffer;
-	byte *vertex_buffer_ptr; // pointer to mapped vertex buffer
+	VkBuffer geometry_source; // optional host upload buffer, same lifetime as vertex_buffer
+	byte *vertex_buffer_ptr; // mapped host allocation in either mode
 	uint32_t vertex_buffer_offset; // VkDeviceSize
 
 	VkDescriptorSet uniform_descriptor;
 	uint32_t		uniform_read_offset;
+	VkBuffer		attr_buffer[8];
 	VkDeviceSize	buf_offset[8];
 	VkDeviceSize	vbo_offset[8];
 
@@ -593,6 +614,8 @@ typedef struct {
 	uint32_t spot_shadow_atlas_rows;
 	uint32_t spot_shadow_max_lights;
 	uint32_t spot_shadow_generation;
+	VkImage csm_world_image;
+	VkImageView csm_world_image_view;
 	VkImage csm_shadow_image;
 	VkImageView csm_shadow_image_view;
 	VkDescriptorSet csm_shadow_descriptor;
@@ -664,6 +687,7 @@ typedef struct {
 		VkFramebuffer dlight_shadow;
 		VkFramebuffer spot_shadow;
 		VkFramebuffer csm_shadow;
+		VkFramebuffer csm_world;
 	} framebuffers;
 
 #ifdef USE_UPLOAD_QUEUE
@@ -674,6 +698,7 @@ typedef struct {
 
 	vk_tess_t tess[ NUM_COMMAND_BUFFERS ], *cmd;
 	int cmd_index;
+	qboolean rotate_offscreen; // Diagnostic only, never advances a swapchain frame.
 
 	struct {
 		VkBuffer		buffer;
@@ -693,6 +718,7 @@ typedef struct {
 
 	// host visible memory that holds vertex, index and uniform data
 	vk_memory_allocation_t geometry_buffer_allocation;
+	vk_memory_allocation_t geometry_device_allocation;
 	VkDeviceSize geometry_buffer_size;
 	VkDeviceSize geometry_buffer_size_new;
 
@@ -749,6 +775,7 @@ typedef struct {
 		VkShaderModule menu_blur_fs;
 		VkShaderModule underwater_fs;
 		VkShaderModule world_outline_fs;
+		VkShaderModule ssao_fs, ssao_resolve_fs;
 		VkShaderModule global_fog_fs;
 
 		VkShaderModule gamma_fs;
@@ -784,9 +811,9 @@ typedef struct {
 	//
 	uint32_t skybox_pipeline;
 
-	// dim 0: 0 - front side, 1 - back size
-	// dim 1: 0 - normal view, 1 - mirror view
-	uint32_t shadow_volume_pipelines[2][2];
+	// [vec4/vec3][front/back][normal/mirror]
+	uint32_t shadow_volume_pipelines[2][2][2];
+	qboolean compact_stencil_xyz;
 	uint32_t shadow_finish_pipeline;
 
 	// dim 0 is based on fogPass_t: 0 - corresponds to FP_EQUAL, 1 - corresponds to FP_LE.
@@ -806,6 +833,9 @@ typedef struct {
 	uint32_t dlight_pipelines_x[3][2][2][2];
 	uint32_t dlight1_pipelines_x[3][2][2][2];
 	uint32_t csm_shadow_pipeline;
+	uint32_t caster_depth_pipeline[3];
+	uint32_t caster_compact_pipeline[3];
+	qboolean compact_caster_xyz;
 #endif
 
 	// debug visualization pipelines
@@ -844,6 +874,8 @@ typedef struct {
 	VkPipeline underwater_copy_pipeline;
 	VkPipeline liquid_snapshot_pipeline;
 	VkPipeline world_outline_pipeline;
+	VkPipeline ssao_pipeline, ssao_resolve_pipeline;
+	qboolean ssao_reported;
 	VkPipeline global_fog_pipeline;
 
 	uint32_t frame_count;

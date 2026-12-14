@@ -332,8 +332,25 @@ static void R_PerformanceCounters( void ) {
 	else if ( r_speeds->integer == 7 )
 	{
 		GLX_CompatPrintFrameCounters();
+#if defined( RENDERER_GLX ) && defined( USE_PMLIGHT )
+		ri.Printf( PRINT_ALL, "glx: IQM submitted %d posed %d layers %d posedLayers %d\n",
+			backEnd.pc.c_iqmGLDraws, backEnd.pc.c_iqmPosedDraws,
+			backEnd.pc.c_iqmLayerDraws, backEnd.pc.c_iqmPosedLayers );
+		ri.Printf( PRINT_ALL, "glx: buffered stages %d fog %d\n",
+			backEnd.pc.c_bufferedStages, backEnd.pc.c_bufferedFog );
+		ri.Printf( PRINT_ALL, "glx: lit world %d/%d merged %d other %d/%d\n",
+			backEnd.pc.c_litWorldDraws, backEnd.pc.c_litWorldIndexes, backEnd.pc.c_litWorldMerged,
+			backEnd.pc.c_litOtherDraws, backEnd.pc.c_litOtherIndexes );
+#endif
 	}
 
+#ifdef USE_PMLIGHT
+	if ( r_speeds->integer == 7 ) {
+		ri.Printf( PRINT_ALL, "shadow receivers: outside %d CSM world %d entity %d\n",
+			tr.pc.c_lit_range_culls, backEnd.pc.c_csmShadowReceiverWorldSurfaces,
+			backEnd.pc.c_csmShadowReceiverEntitySurfaces );
+	}
+#endif
 	if ( ( r_speeds->integer == 4 || shadowDebug || csmDebug || spotShadowDebug ) && tr.shadowManager.planned ) {
 		const shadowManager_t *manager = &tr.shadowManager;
 
@@ -447,6 +464,9 @@ static void R_PerformanceCounters( void ) {
 
 		R_ShadowFilterOffsets( effectiveFilter, &filterInner, &filterOuter );
 
+		ri.Printf( PRINT_ALL, "shadow reuse mask:%i sun:%i/%i point:%i/%i moving:%i bindings:%i\n",
+			r_shadowReuse->integer, backEnd.pc.c_csmRestorePixels, backEnd.pc.c_csmRestoreTotal,
+			backEnd.pc.c_pointFacesReused, backEnd.pc.c_pointFacesTotal, backEnd.pc.c_pointFacesMoving, backEnd.pc.c_shadowBindingHits );
 		ri.Printf( PRINT_ALL,
 			"dlight shadows plan:%i/%i cand:%i atlas:%ix%i/%i fill:%i%% filter:%s taps:%i offsets:%.2f/%.2f render lights:%i faces:%i batches:%i draws:%i surfs:%i cpu:%ims skip disabled:%i linear:%i nosurf:%i invalid:%i overflow:%i budget:%i lowvalue:%i\n",
 			tr.pc.c_dlightShadowPlanned, tr.pc.c_dlightShadowConsidered,
@@ -748,16 +768,28 @@ RE_StretchPic
 void RE_StretchPic( float x, float y, float w, float h,
 					float s1, float t1, float s2, float t2, qhandle_t hShader ) {
 	stretchPicCommand_t	*cmd;
+	shader_t *shader;
+	shader_t *vecShader = NULL;
+	float vs1 = s1, vt1 = t1, vs2 = s2, vt2 = t2;
 
 	if ( !tr.registered ) {
 		return;
+	}
+	shader = R_GetShaderByHandle( hShader );
+	if ( R_VectorResolveStretchPic( shader, w, h, s1, t1, s2, t2,
+			&vecShader, &vs1, &vt1, &vs2, &vt2 ) ) {
+		shader = vecShader;
+		s1 = vs1;
+		t1 = vt1;
+		s2 = vs2;
+		t2 = vt2;
 	}
 	cmd = R_GetCommandBuffer( sizeof( *cmd ) );
 	if ( !cmd ) {
 		return;
 	}
 	cmd->commandId = RC_STRETCH_PIC;
-	cmd->shader = R_GetShaderByHandle( hShader );
+	cmd->shader = shader;
 	cmd->x = x;
 	cmd->y = y;
 	cmd->w = w;
@@ -828,6 +860,10 @@ void RE_BeginFrame( stereoFrame_t stereoFrame ) {
 		return;
 	}
 
+#ifdef RENDERER_GLX
+	backEnd.glxFrameStart = ( r_speeds->integer == 7 && ri.Microseconds ) ? ri.Microseconds() : 0;
+	backEnd.glxBufferClientArrays = qfalse;
+#endif
 	glState.finishCalled = qfalse;
 
 	tr.frameCount++;
@@ -839,8 +875,20 @@ void RE_BeginFrame( stereoFrame_t stereoFrame ) {
 
 	backEnd.color2D.u32 = ~0U;
 
-	// check for errors
-	GL_CheckErrors();
+	// glGetError can drain a threaded driver's queue, even when its result
+	// is ignored. Keep diagnostics and changes to renderer state synchronous.
+#if defined( RENDERER_GLX ) && defined( USE_FBO ) && defined( NDEBUG )
+	if ( GLX_CompatBeginAsyncFrame( r_ignoreGLErrors->integer == 1 && !r_finish->integer &&
+		fboEnabled && !r_hdr->integer && !ri.Cvar_CheckGroup( CVG_RENDERER ) ) ) {
+		const int mode = r_glxBufferedArrays->integer;
+		// Avoid additional VSync frame misses on drivers that throttle in draw calls.
+		backEnd.glxBufferClientArrays = ( mode == 1 ||
+			( mode == 2 && ri.Cvar_VariableIntegerValue( "r_swapInterval" ) == 0 ) ) ? qtrue : qfalse;
+	} else
+#endif
+	{
+		GL_CheckErrors();
+	}
 
 	if ( ( cmd = R_GetCommandBuffer( sizeof( *cmd ) ) ) == NULL )
 		return;

@@ -20,10 +20,13 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 #include "tr_local.h"
+#include "../renderercommon/tr_baked_lighting.h"
 #include "tr_glx_compat.h"
 
 backEndData_t	*backEndData;
 backEndState_t	backEnd;
+
+#include "../renderercommon/tr_stencil_profile.h"
 
 const float *GL_Ortho( const float left, const float right, const float bottom, const float top, const float znear, const float zfar )
 {
@@ -574,17 +577,31 @@ static void SetViewportAndScissor( void ) {
 }
 
 #ifdef USE_FBO
-static void RB_DrawWorldCelOutlineForScene( qboolean *drawn ) {
+static void RB_DrawOpaqueDepthEffects( qboolean *drawn ) {
 	int savedTime;
 	double savedFloatTime;
+#ifdef RENDERER_GLX
+	const qboolean ssao = r_ssao->integer && r_ssaoStrength->value > 0.0f;
+#else
+	const qboolean ssao = qfalse;
+#endif
 
-	if ( *drawn || !R_CelShadingWorldActive() ) {
+	if ( *drawn ) {
+		return;
+	}
+	*drawn = qtrue;
+	if ( !ssao && !R_CelShadingWorldActive() ) {
 		return;
 	}
 
 	savedTime = backEnd.refdef.time;
 	savedFloatTime = backEnd.refdef.floatTime;
 
+#ifdef RENDERER_GLX
+	if ( ssao ) {
+		FBO_DrawSSAO();
+	}
+#endif
 	FBO_DrawWorldCelOutline();
 
 	backEnd.refdef.time = savedTime;
@@ -593,8 +610,6 @@ static void RB_DrawWorldCelOutlineForScene( qboolean *drawn ) {
 	if ( !backEnd.projection2D ) {
 		SetViewportAndScissor();
 	}
-
-	*drawn = qtrue;
 }
 #endif
 
@@ -846,6 +861,7 @@ RB_RenderDrawSurfList
 */
 static qboolean RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 	shader_t		*shader, *oldShader;
+	qboolean		timingStencil = qfalse;
 	int				fogNum;
 	int				entityNum, oldEntityNum;
 	int				dlighted;
@@ -938,6 +954,10 @@ static qboolean RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs )
 			if ( oldShader != NULL ) {
 				RB_EndSurface();
 			}
+			if ( timingStencil && shader != tr.shadowShader ) {
+				GLX_CompatEndGpuPassTimer( GLX_GPU_PASS_STENCIL );
+				timingStencil = qfalse;
+			}
 #ifdef USE_PMLIGHT
 			#define INSERT_POINT SS_FOG
 			if ( backEnd.refdef.numLitSurfs && oldShaderSort < INSERT_POINT && shader->sort >= INSERT_POINT ) {
@@ -960,10 +980,10 @@ static qboolean RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs )
 			oldShaderSort = shader->sort;
 #endif
 #ifdef USE_FBO
-			// Limit the world outline depth snapshot to opaque world geometry so
+			// Limit SSAO and the world outline snapshot to opaque geometry so
 			// view-facing see-through/autosprite passes stay above it.
 			if ( shader->sort > SS_OPAQUE ) {
-				RB_DrawWorldCelOutlineForScene( &worldCelOutlineDrawn );
+				RB_DrawOpaqueDepthEffects( &worldCelOutlineDrawn );
 			}
 			/* Opaque depth for the waterline rejection is copied at the fixed
 			 * SS_FOG boundary, after deferred opaque work; idempotent when the
@@ -994,6 +1014,12 @@ static qboolean RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs )
 				oldEntityNum = -1;
 			}
 #endif
+			// The sort groups stencil volumes across entities. Time this block
+			// once per diagnostic view, excluding the later fullscreen resolve.
+			if ( rb_stencilProfile && !timingStencil && shader == tr.shadowShader ) {
+				GLX_CompatBeginGpuPassTimer( GLX_GPU_PASS_STENCIL );
+				timingStencil = qtrue;
+			}
 			RB_BeginSurface( shader, fogNum );
 			oldShader = shader;
 		}
@@ -1110,6 +1136,9 @@ static qboolean RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs )
 	if ( oldShader != NULL ) {
 		RB_EndSurface();
 	}
+	if ( timingStencil ) {
+		GLX_CompatEndGpuPassTimer( GLX_GPU_PASS_STENCIL );
+	}
 
 #ifdef USE_PMLIGHT
 	if ( !csmReceiverDrawn ) {
@@ -1198,6 +1227,19 @@ static void RB_RenderLitSurfList( dlight_t* dl ) {
 		}
 
 		R_DecomposeLitSort( litSurf->sort, &entityNum, &shader, &fogNum );
+#if defined( RENDERER_GLX ) && defined( USE_VBO )
+		// Only adjacent runs within this light and world transform. Keep the
+		// first material active until an incompatible run forces a flush.
+		if ( r_glxLitBatch->integer && oldShader && tess.vboIndex && tess.allowVBO &&
+			entityNum == REFENTITYNUM_WORLD && oldEntityNum == entityNum && !fogNum && !tess.fogNum ) {
+			const litSurf_t *last = VBO_MergeLitRun( shader, litSurf );
+			if ( last ) {
+				litSurf = last;
+				oldSort = MAX_UINT;
+				continue;
+			}
+		}
+#endif
 
 		// anything BEFORE opaque is sky/portal, anything AFTER it should never have been added
 		//assert( shader->sort == SS_OPAQUE );
@@ -2006,7 +2048,6 @@ static qboolean RB_DlightShadowSurfaceBounds( const surfaceType_t *surface, vec3
 	const srfSurfaceFace_t *face;
 	const srfGridMesh_t *grid;
 	const srfTriangles_t *triangles;
-	int i;
 
 	if ( !surface ) {
 		return qfalse;
@@ -2018,10 +2059,8 @@ static qboolean RB_DlightShadowSurfaceBounds( const surfaceType_t *surface, vec3
 			if ( face->numPoints <= 0 ) {
 				return qfalse;
 			}
-			ClearBounds( mins, maxs );
-			for ( i = 0; i < face->numPoints; i++ ) {
-				AddPointToBounds( face->points[i], mins, maxs );
-			}
+			VectorCopy( face->bounds[0], mins );
+			VectorCopy( face->bounds[1], maxs );
 			return qtrue;
 		case SF_GRID:
 			grid = (const srfGridMesh_t *)surface;
@@ -2094,7 +2133,18 @@ static qboolean RB_DlightShadowSurfaceBoundsMemo( const surfaceType_t *surface, 
 	slot->serial = rb_dlightCasterBoundsMemoSerial;
 	slot->surface = surface;
 	slot->entityNum = entityNum;
-	slot->hasBounds = RB_DlightShadowSurfaceBounds( surface, mins, maxs );
+#ifdef RENDERER_GLX
+	// A posed section can touch fewer faces than its full model. The
+	// memo lasts one light only. A missing skin uses the frame bounds.
+	if ( r_glxLightShadowFastPath->integer && surface && *surface == SF_IQM &&
+		((const srfIQModel_t *)surface)->num_vertexes > 0 && backEnd.currentEntity &&
+		RB_IQMSkinBounds( (const srfIQModel_t *)surface, mins, maxs ) ) {
+		slot->hasBounds = qtrue;
+	} else
+#endif
+	{
+		slot->hasBounds = RB_DlightShadowSurfaceBounds( surface, mins, maxs );
+	}
 	if ( slot->hasBounds ) {
 		VectorCopy( mins, slot->mins );
 		VectorCopy( maxs, slot->maxs );
@@ -2120,6 +2170,23 @@ static qboolean RB_DlightShadowBoundsCulledForOrientation( const vec3_t mins, co
 		0.75f * R_ShadowClampCasterNormalBias(
 			r_dlightShadowCasterNormalBias ?
 				r_dlightShadowCasterNormalBias->value : 0.25f );
+
+#ifdef RENDERER_GLX
+	// The world basis is identity. Its support corner gives exactly the
+	// maximum plane distance without transforming or testing eight points.
+	if ( r_glxLightShadowFastPath->integer && backEnd.currentEntity == &tr.worldEntity && or == &backEnd.or ) {
+		for ( i = 0; i < 4; i++ ) {
+			plane = &backEnd.viewParms.frustum[i];
+			for ( j = 0; j < 3; j++ ) {
+				local[j] = plane->normal[j] < 0.0f ? mins[j] : maxs[j];
+			}
+			if ( DotProduct( local, plane->normal ) < plane->dist - cullEpsilon ) {
+				return qtrue;
+			}
+		}
+		return qfalse;
+	}
+#endif
 
 	for ( i = 0; i < 8; i++ ) {
 		local[0] = (i & 1) ? maxs[0] : mins[0];
@@ -2283,6 +2350,8 @@ static uint64_t RB_DlightShadowCacheHash64String( uint64_t hash, const char *val
 	return RB_DlightShadowCacheHash64UInt( hash, 0 );
 }
 
+#include "../renderercommon/tr_point_shadow_list.h"
+
 static qboolean RB_DlightShadowCacheSignature( const dlight_t *dl,
 	const shadowPointLightPlan_t *plan, uint64_t *signature )
 {
@@ -2336,8 +2405,14 @@ static qboolean RB_DlightShadowCacheSignature( const dlight_t *dl,
 			continue;
 		}
 		casterShader = RB_DlightShadowEffectiveShader( shader );
-		if ( entityNum != REFENTITYNUM_WORLD ) {
+		if ( rb_pointList.active && !RB_QueuePointCaster( litSurf, shader, entityNum ) ) {
 			return qfalse;
+		}
+		if ( entityNum != REFENTITYNUM_WORLD ) {
+			if ( !rb_pointList.active ) {
+				return qfalse;
+			}
+			continue;
 		}
 
 		hash = RB_DlightShadowCacheHash64UInt( hash, litSurf->sort );
@@ -2431,8 +2506,43 @@ typedef struct {
 
 static csmWorldTile_t rb_csmWorldTiles[CSM_MAX_CASCADES];
 
+#ifdef RENDERER_GLX
+#include "../renderercommon/tr_csm_moving_mask.h"
+#endif
+#include "../renderercommon/tr_shadow_restore.h"
+
+#ifdef RENDERER_GLX
+int RB_GLXSunRestore( int index, int size, int rects[2][4] )
+{
+	int i, area, cost;
+	glxSunBox_t pair[2];
+	if ( !RB_CSMRestoreRegion( index, size, &rects[0][0], &rects[0][1], &rects[0][2], &rects[0][3] ) )
+		return 0;
+	area = cost = rects[0][2] * rects[0][3];
+	if ( (r_shadowReuse->integer & 1) && rb_csmWrites[index].size == size && r_glxSunCoverage->integer )
+		cost = GLX_SunBestPair( &rb_glxSunWrites[index], area, pair );
+	if ( r_speeds->integer == 7 )
+		ri.Printf( PRINT_ALL, "glx: sun restore %d pixels %d box %d\n", index, cost, area );
+	if ( cost >= area ) return 1;
+	backEnd.pc.c_csmRestorePixels -= area - cost;
+	for ( i = 0; i < 2; ++i ) {
+		rects[i][0] = pair[i].lo[0];
+		rects[i][1] = pair[i].lo[1];
+		rects[i][2] = pair[i].hi[0] - pair[i].lo[0];
+		rects[i][3] = pair[i].hi[1] - pair[i].lo[1];
+	}
+	return 2;
+}
+#endif
+
 void RB_InvalidateCSMWorld( void )
 {
+	Com_Memset( rb_csmWrites, 0, sizeof( rb_csmWrites ) );
+#ifdef RENDERER_GLX
+	Com_Memset( rb_movingMasks, 0, sizeof( rb_movingMasks ) );
+	rb_recordMask = NULL;
+#endif
+	rb_csmPending.size = 0;
 	// BSP allocations may reuse addresses after a map change.
 	rb_csmShadowCache.valid = qfalse;
 	Com_Memset( rb_csmWorldTiles, 0, sizeof( rb_csmWorldTiles ) );
@@ -2498,6 +2608,8 @@ static qboolean RB_CSMShadowSurfaceAllowed( const shader_t *shader, const surfac
 	}
 }
 
+#include "../renderercommon/tr_csm_bounds.h"
+
 static qboolean RB_CSMShadowSurfaceCulledForCascade( const surfaceType_t *surface,
 	const orientationr_t *or, const csmCascadePlan_t *cascade )
 {
@@ -2511,6 +2623,9 @@ static qboolean RB_CSMShadowSurfaceCulledForCascade( const surfaceType_t *surfac
 	if ( r_nocull->integer || !or || !cascade ||
 		!RB_DlightShadowSurfaceBounds( surface, mins, maxs ) ) {
 		return qfalse;
+	}
+	if ( backEnd.currentEntity == &tr.worldEntity && or == &backEnd.or ) {
+		return RB_CSMWorldBoxCulled( mins, maxs, cascade );
 	}
 
 	for ( i = 0; i < 8; i++ ) {
@@ -2551,34 +2666,7 @@ static qboolean RB_CSMShadowSurfaceCulledForCascade( const surfaceType_t *surfac
 	return qfalse;
 }
 
-static qboolean RB_CSMShadowDrawSurfAllowed( const drawSurf_t *drawSurf, int *entityNum )
-{
-	shader_t *shader;
-	int fogNum;
-	int dlighted;
-
-	if ( !drawSurf || !drawSurf->surface ) {
-		return qfalse;
-	}
-
-	R_DecomposeSort( drawSurf->sort, entityNum, &shader, &fogNum, &dlighted );
-	return ( RB_CSMShadowEntityAllowed( *entityNum ) &&
-		RB_CSMShadowSurfaceAllowed( shader, drawSurf->surface ) ) ? qtrue : qfalse;
-}
-
-static int RB_CSMShadowCountDrawSurfs( drawSurf_t *drawSurfs, int numDrawSurfs )
-{
-	int count = 0;
-	int entityNum;
-	int i;
-
-	for ( i = 0; i < numDrawSurfs; i++ ) {
-		if ( RB_CSMShadowDrawSurfAllowed( &drawSurfs[i], &entityNum ) ) {
-			count++;
-		}
-	}
-	return count;
-}
+#include "../renderercommon/tr_csm_iqm.h"
 
 static float RB_CSMShadowCacheQuantizeDepth( float value, float texelSize )
 {
@@ -2594,6 +2682,9 @@ static unsigned int RB_CSMDepthSettings( void )
 	unsigned int hash = RB_DlightShadowCacheHashUInt( 2166136261U, r_nocull->integer );
 	hash = RB_DlightShadowCacheHashFloat( hash, r_lodCurveError->value );
 	hash = RB_DlightShadowCacheHashUInt( hash, r_csmFastPath->integer );
+#if defined( RENDERER_GLX ) && defined( USE_VBO )
+	hash = RB_DlightShadowCacheHashUInt( hash, r_glxCsmWorldVbo->integer );
+#endif
 	hash = RB_DlightShadowCacheHashUInt( hash, r_drawworld->integer );
 	hash = RB_DlightShadowCacheHashUInt( hash, r_nocurves->integer );
 	hash = RB_DlightShadowCacheHashFloat( hash, tr.csm.casterSlopeBias );
@@ -2800,7 +2891,11 @@ static qboolean RB_CSMStaticSurface( int entityNum, const shader_t *shader, surf
 // can block sunlight. Use it for receivers, never for fixed world depth.
 static int RB_RenderCSMWorld( const bmodel_t *world, const csmCascadePlan_t *cascade, double originalTime )
 {
-	int i, count = 0;
+	int i, count = 0, queued = 0;
+#if defined( RENDERER_GLX ) && defined( USE_VBO )
+	const qboolean batch = r_glxCsmWorldVbo->integer && r_vbo->integer && ARB_CSMCasterAvailable();
+	int worldIndexes = 0;
+#endif
 
 	if ( !r_drawworld->integer ) {
 		return 0;
@@ -2814,6 +2909,16 @@ static int RB_RenderCSMWorld( const bmodel_t *world, const csmCascadePlan_t *cas
 			RB_CSMShadowSurfaceCulledForCascade( surf->data, &backEnd.or, cascade ) ) {
 			continue;
 		}
+#if defined( RENDERER_GLX ) && defined( USE_VBO )
+		// Preserve per-view curve LOD. Nonresident and remapped geometry
+		// uses the original tessellation path, as does a full index queue.
+		if ( batch && *surf->data != SF_GRID && surf->shader->isStaticShader &&
+			!surf->shader->remappedShader && VBO_QueueCSMWorld( surf->shader,
+				VBO_WorldSurfaceItemIndex( surf->data ), &worldIndexes, NULL, qfalse ) ) {
+			++queued;
+			continue;
+		}
+#endif
 		if ( !count ) {
 			RB_BeginSurface( tr.defaultShader, 0 );
 			tess.allowVBO = qfalse;
@@ -2826,6 +2931,12 @@ static int RB_RenderCSMWorld( const bmodel_t *world, const csmCascadePlan_t *cas
 		RB_EndSurface();
 		tess.csmCasterPass = qfalse;
 	}
+#if defined( RENDERER_GLX ) && defined( USE_VBO )
+	if ( worldIndexes ) {
+		ARB_DrawCSMCasterBatch( worldIndexes );
+	}
+#endif
+	count += queued;
 	backEnd.pc.c_csmShadowAtlasSurfaces += count;
 	backEnd.pc.c_csmWorldSurfaces += count;
 	return count;
@@ -2846,6 +2957,171 @@ static uint64_t RB_CSMWorldTileKey( uint64_t key, const csmCascadePlan_t *cascad
 	return key;
 }
 
+#ifdef RENDERER_GLX
+
+static glxSunMask_t rb_sunMasks[CSM_MAX_CASCADES], *rb_sunMask;
+static qboolean rb_sunMaskActive;
+static unsigned rb_sunTriangles, rb_sunSkipped, rb_sunBatches;
+static int rb_sunUnknown;
+
+// Per RB_DrawSurfs command, never shared across views or frames. Use a
+// bounded scratch list and fall back to the original traversal on overflow.
+typedef struct {
+	shader_t *shader;
+	int surface, entity;
+	unsigned int splits, interior;
+} glxSunReceiver_t;
+static glxSunReceiver_t rb_sunReceivers[16384];
+static const drawSurf_t *rb_sunSource;
+static int rb_sunSourceCount, rb_sunReceiverCount;
+static unsigned rb_sunHits;
+static int64_t rb_sunMaskUsec;
+
+// Before the far depth pass, use the same draw list and split interval as
+// the later receiver pass. Never make the static cache depend on this list.
+// Publish only a complete list. Unknown bounds retain the normal draw path.
+static qboolean RB_BuildSunMask( const drawSurf_t *surfs, int count,
+	const viewParms_t *view, int index, int size )
+{
+	const qboolean plan = r_glxSunPlan->integer && count <= ARRAY_LEN( rb_sunReceivers );
+	const int first = plan ? 0 : index;
+	const int end = plan ? tr.csm.cascadeCount : index + 1;
+	float innerSq[CSM_MAX_CASCADES], outerSq[CSM_MAX_CASCADES];
+	unsigned hits = 0;
+	int i, split, used = 0;
+	rb_sunMask = &rb_sunMasks[index];
+	if ( plan && rb_sunSource == surfs && rb_sunSourceCount == count ) return qtrue;
+	for ( split = first; split < end; ++split ) {
+		const csmCascadePlan_t *c = &tr.csm.cascades[split];
+		const float inner = MAX( 0.0f, R_CSMReceiverNear( c, split ) - 1.0f );
+		const float outer = c->splitFar + 1.0f;
+		innerSq[split] = inner * inner;
+		outerSq[split] = outer * outer;
+		if ( split && !GLX_SunMaskBegin( &rb_sunMasks[split], c, size ) ) return qfalse;
+	}
+	for ( i = 0; i < count; ++i ) {
+		const surfaceType_t *surface = surfs[i].surface;
+		const trRefEntity_t *ent = NULL;
+		glxSunRect_t rect;
+		shader_t *shader;
+		int entity, fog, lit;
+		vec3_t mins, maxs;
+		float nearestSq = 0, farthestSq = 0;
+		unsigned visible = 0, interiorBits = 0;
+		qboolean radial;
+		int j;
+		if ( surfs[i].flags & DSF_SHADOW_CASTER_ONLY ) continue;
+		R_DecomposeSort( surfs[i].sort, &entity, &shader, &fog, &lit );
+		if ( !RB_CSMShadowEntityAllowed( entity ) || !RB_CSMShadowSurfaceAllowed( shader, surface ) ) continue;
+		if ( entity != REFENTITYNUM_WORLD ) ent = &backEnd.refdef.entities[entity];
+		backEnd.currentEntity = ent ? ent : &tr.worldEntity;
+		if ( ent && *surface == SF_IQM && ((const srfIQModel_t *)surface)->data->num_poses ) {
+			const srfIQModel_t *iqm = (const srfIQModel_t *)surface;
+			if ( !iqm->num_vertexes || !iqm->num_triangles ) continue;
+			if ( !RB_IQMSkinBounds( iqm, mins, maxs ) ) {
+				rb_sunUnknown = *surface;
+				return qfalse;
+			}
+		} else if ( !RB_DlightShadowSurfaceBounds( surface, mins, maxs ) ) {
+			rb_sunUnknown = *surface;
+			return qfalse;
+		}
+		// Distance to the eye in the original view, never the light's view.
+		// Keep every potential sample in the crossfade between two splits.
+		radial = !shader->numDeforms && !shader->remappedShader;
+		if ( radial ) {
+			for ( j = 0; j < 3; ++j ) {
+				float lo = mins[j], hi = maxs[j];
+				float nearest, farthest;
+				if ( ent ) {
+					int k;
+					// Match RB_CSMReceiverOutsideSplit's operation order.
+					lo = hi = plan ? ent->e.origin[j] - view->or.origin[j] : ent->e.origin[j];
+					for ( k = 0; k < 3; ++k ) {
+						const float a = ent->e.axis[k][j];
+						lo += a * (a < 0 ? maxs[k] : mins[k]);
+						hi += a * (a < 0 ? mins[k] : maxs[k]);
+					}
+				}
+				if ( !plan || !ent ) {
+					lo -= view->or.origin[j];
+					hi -= view->or.origin[j];
+				}
+				nearest = MAX( 0.0f, MAX( lo, -hi ) );
+				farthest = MAX( fabsf( lo ), fabsf( hi ) );
+				nearestSq += nearest * nearest;
+				farthestSq += farthest * farthest;
+			}
+		}
+		for ( split = first; split < end; ++split ) {
+			const csmCascadePlan_t *c = &tr.csm.cascades[split];
+			const qboolean outside = radial && ( farthestSq < innerSq[split] || nearestSq > outerSq[split] );
+			if ( plan ) {
+				if ( !ent ) {
+					qboolean interior = radial &&
+						GLX_SunInsideFade( nearestSq, farthestSq, split ? c->splitNear + 1.0f : 2.0f,
+							c->splitFar * CSM_FADE_START - 1.0f );
+					if ( outside || !GLX_SunWorldVisible( c, mins, maxs, c->texelSize * 2.0f, &interior ) ) continue;
+					if ( interior ) interiorBits |= 1u << split;
+				} else if ( outside && *surface == SF_IQM &&
+					( !ent->iqmCorrections || ((const srfIQModel_t *)surface)->data->num_poses ) ) {
+					continue;
+				}
+				visible |= 1u << split;
+			}
+			if ( !split || outside ) continue;
+			if ( !GLX_SunMaskRect( &rb_sunMasks[split], mins, maxs, ent ? ent->e.origin : NULL,
+				ent ? ent->e.axis : NULL, 0, &rect ) ) {
+				rb_sunUnknown = -(int)*surface;
+				return qfalse;
+			}
+			GLX_SunMaskMark( &rb_sunMasks[split], &rect );
+		}
+		if ( plan ) {
+			if ( !ent || (radial && *surface == SF_IQM) ) hits += end;
+			if ( visible ) {
+				glxSunReceiver_t *item = &rb_sunReceivers[used++];
+				item->surface = i;
+				item->shader = shader;
+				item->entity = entity;
+				item->splits = visible;
+				item->interior = interiorBits;
+			}
+		}
+	}
+	if ( plan ) {
+		rb_sunReceiverCount = used;
+		rb_sunHits = hits;
+		rb_sunSource = surfs;
+		rb_sunSourceCount = count;
+	}
+	return qtrue;
+}
+
+// Called after the complete IQM batch is known. Its box includes the actual
+// pose or depth proxy, even if the caller replayed a resident GPU range.
+qboolean RB_GLXSkipSunCaster( csmWriteBounds_t *bounds )
+{
+	glxSunRect_t rect;
+	const unsigned triangles = tess.numIndexes / 3;
+	float margin;
+	if ( r_speeds->integer == 7 ) rb_sunTriangles += triangles;
+	if ( !rb_sunMaskActive || !backEnd.currentEntity || backEnd.currentEntity == &tr.worldEntity ||
+		!tess.numVertexes || tess.iqmVertexes != tess.numVertexes || tess.iqmIndexes != tess.numIndexes ||
+		tess.shader != tr.defaultShader || tess.shader->numDeforms ) return qfalse;
+	if ( !bounds->valid ) {
+		RB_MeasureCSMWrites( bounds->mins, bounds->maxs );
+		bounds->valid = qtrue;
+	}
+	margin = R_ShadowClampCasterNormalBias( r_csmCasterNormalBias->value ) + 0.125f;
+	if ( !GLX_SunMaskRect( rb_sunMask, bounds->mins, bounds->maxs, backEnd.or.origin,
+		backEnd.or.axis, margin, &rect ) || GLX_SunMaskTouches( rb_sunMask, &rect ) ) return qfalse;
+	rb_sunSkipped += triangles;
+	rb_sunBatches++;
+	return qtrue;
+}
+#endif
+
 static int RB_RenderCSMShadowCascade( drawSurf_t *drawSurfs, int numDrawSurfs,
 	const csmCascadePlan_t *cascade, double originalTime, qboolean separateWorld )
 {
@@ -2859,6 +3135,7 @@ static int RB_RenderCSMShadowCascade( drawSurf_t *drawSurfs, int numDrawSurfs,
 	for ( i = 0; i < numDrawSurfs; i++ ) {
 		drawSurf_t *drawSurf = &drawSurfs[i];
 		shader_t *shader;
+		csmIQMCaster_t *caster = NULL;
 		int entityNum;
 		int fogNum;
 		int dlighted;
@@ -2870,6 +3147,16 @@ static int RB_RenderCSMShadowCascade( drawSurf_t *drawSurfs, int numDrawSurfs,
 		}
 		if ( separateWorld && RB_CSMStaticSurface( entityNum, shader, *drawSurf->surface ) ) {
 			continue;
+		}
+
+		if ( entityNum != REFENTITYNUM_WORLD && *drawSurf->surface == SF_IQM ) {
+			csmIQMCaster_t *entry = &rb_csmIQMCasters[entityNum];
+			if ( entry->depth && !entry->missing ) {
+				if ( entry->drawn == cascade ) {
+					continue;
+				}
+				caster = entry;
+			}
 		}
 
 		if ( entityNum != currentEntityNum ) {
@@ -2884,7 +3171,9 @@ static int RB_RenderCSMShadowCascade( drawSurf_t *drawSurfs, int numDrawSurfs,
 			currentEntityNum = entityNum;
 		}
 
-		if ( RB_CSMShadowSurfaceCulledForCascade( drawSurf->surface, &casterOr, cascade ) ) {
+		// Do not use uncorrected animation bounds for procedural poses.
+		if ( !( *drawSurf->surface == SF_IQM && backEnd.currentEntity->iqmCorrections ) &&
+			RB_CSMShadowSurfaceCulledForCascade( drawSurf->surface, &casterOr, cascade ) ) {
 			continue;
 		}
 
@@ -2895,8 +3184,17 @@ static int RB_RenderCSMShadowCascade( drawSurf_t *drawSurfs, int numDrawSurfs,
 			surfaceActive = qtrue;
 		}
 
-		rb_surfaceTable[ *drawSurf->surface ]( drawSurf->surface );
-		surfaces++;
+		if ( caster ) {
+			int part;
+			caster->drawn = cascade;
+			for ( part = 0; part < caster->depth->num_surfaces; ++part ) {
+				rb_surfaceTable[SF_IQM]( &caster->depth->surfaces[part].surfaceType );
+			}
+			surfaces += caster->depth->num_surfaces;
+		} else {
+			rb_surfaceTable[ *drawSurf->surface ]( drawSurf->surface );
+			surfaces++;
+		}
 	}
 
 	if ( surfaceActive ) {
@@ -2934,7 +3232,7 @@ static void RB_RenderCSMShadowAtlas( drawSurf_t *drawSurfs, int numDrawSurfs )
 			!R_ShadowManagerPassScheduled( &tr.shadowManager,
 				SHADOW_MANAGER_PASS_CSM_ATLAS ) ) ||
 		!tr.csm.enabled || !FBO_CSMShadowsAvailable() ||
-		RB_CSMShadowCountDrawSurfs( drawSurfs, numDrawSurfs ) <= 0 ) {
+		!RB_CSMHasDrawSurfs( drawSurfs, numDrawSurfs ) ) {
 		return;
 	}
 
@@ -2956,7 +3254,9 @@ static void RB_RenderCSMShadowAtlas( drawSurf_t *drawSurfs, int numDrawSurfs )
 	}
 
 	RB_EndSurface();
-	if ( !FBO_BeginCSMShadowAtlas() ) {
+	world = tr.world && tr.world->numBmodels > 0 ? &tr.world->bmodels[0] : NULL;
+	split = world && !R_BakedSunActive() && r_csmWorldCache->integer && FBO_CSMWorldAvailable();
+	if ( !FBO_BeginCSMShadowAtlas( split && (r_shadowReuse->integer & 1) ) ) {
 		return;
 	}
 
@@ -2966,6 +3266,7 @@ static void RB_RenderCSMShadowAtlas( drawSurf_t *drawSurfs, int numDrawSurfs )
 
 	startMsec = R_ProfileMilliseconds();
 	GLX_CompatBeginGpuPassTimer( GLX_GPU_PASS_CSM_SHADOW );
+	RB_PrepareCSMIQMCasters( drawSurfs, numDrawSurfs );
 	savedRefdef = backEnd.refdef;
 	savedViewParms = backEnd.viewParms;
 	savedOr = backEnd.or;
@@ -2979,8 +3280,6 @@ static void RB_RenderCSMShadowAtlas( drawSurf_t *drawSurfs, int numDrawSurfs )
 	originalTime = backEnd.refdef.floatTime;
 	RB_SetCSMShadowCasterDepthBias( qtrue );
 	surfaces = 0;
-	world = tr.world && tr.world->numBmodels > 0 ? &tr.world->bmodels[0] : NULL;
-	split = world && r_csmWorldCache->integer && FBO_CSMWorldAvailable();
 	if ( split ) {
 		// The static list is immutable until RB_InvalidateCSMWorld at map load.
 		worldKey = RB_DlightShadowCacheHash64Ptr( 14695981039346656037ULL, world->firstSurface );
@@ -2997,10 +3296,18 @@ static void RB_RenderCSMShadowAtlas( drawSurf_t *drawSurfs, int numDrawSurfs )
 		if ( split ) {
 			csmWorldTile_t *tile = &rb_csmWorldTiles[cascadeIndex];
 			const uint64_t key = RB_CSMWorldTileKey( worldKey, cascade );
+			if ( r_speeds->integer == 7 )
+				ri.Printf( PRINT_ALL, "CSM tile %d mode %d redraw %d texel %.3f\n", cascadeIndex,
+					r_csmWorldCache->integer, tile->generation != generation || tile->signature != key, cascade->texelSize );
 			if ( tile->generation == generation && tile->signature == key ) {
 				FBO_CopyCSMWorldTile( cascadeIndex, qtrue );
 				backEnd.pc.c_csmWorldHits++;
 			} else {
+				// The scissor is this cascade's tile. A new light-space
+				// projection invalidates even the unchanged pixels.
+				if ( r_shadowReuse->integer & 1 ) {
+					qglClear( GL_DEPTH_BUFFER_BIT );
+				}
 				tile->surfaces = RB_RenderCSMWorld( world, cascade, originalTime );
 				FBO_CopyCSMWorldTile( cascadeIndex, qfalse );
 				tile->signature = key;
@@ -3008,14 +3315,43 @@ static void RB_RenderCSMShadowAtlas( drawSurf_t *drawSurfs, int numDrawSurfs )
 				backEnd.pc.c_csmWorldMisses++;
 			}
 			surfaces += tile->surfaces;
-		} else if ( world ) {
+		} else if ( world && !R_BakedSunActive() ) {
 			// Cache-off and unsupported depth blits must produce the same image.
 			surfaces += RB_RenderCSMWorld( world, cascade, originalTime );
 		}
+		RB_BeginCSMWrites( cascadeIndex, split );
+#ifdef RENDERER_GLX
+		RB_BeginMovingMask( cascadeIndex, shadowParms.viewportWidth,
+			r_glxSunCoverage->integer && r_glxCsmReceiverFastPath->integer &&
+			!qlRendererCvars.debugShaderIndex->integer && !r_showtris->integer && !r_shownormals->integer );
+		rb_sunTriangles = rb_sunSkipped = rb_sunBatches = rb_sunUnknown = 0;
+		// A view-dependent omission must never survive in a full-atlas hit.
+		// Skip this work on the near split where nearly every model is needed.
+		rb_sunMaskActive = qfalse;
+		if ( cascadeIndex > 0 && r_glxSunCoverage->integer &&
+			r_csmFastPath->integer && r_glxCsmReceiverFastPath->integer && !r_nocull->integer &&
+			!qlRendererCvars.debugShaderIndex->integer &&
+			(!r_shadowCorrectness || !r_shadowCorrectness->integer) && !r_showtris->integer && !r_shownormals->integer ) {
+			const int64_t start = (r_speeds->integer == 7 && ri.Microseconds) ? ri.Microseconds() : 0;
+			rb_sunMaskActive = RB_BuildSunMask( drawSurfs, numDrawSurfs, &savedViewParms, cascadeIndex,
+				shadowParms.viewportWidth );
+			if ( start ) rb_sunMaskUsec += ri.Microseconds() - start;
+		}
+		backEnd.currentEntity = &tr.worldEntity;
+#endif
 		surfaces += RB_RenderCSMShadowCascade( drawSurfs, numDrawSurfs,
 			cascade, originalTime, world != NULL );
+#ifdef RENDERER_GLX
+		rb_recordMask = NULL;
+		if ( r_speeds->integer == 7 )
+			ri.Printf( PRINT_ALL, "glx: sun split %d mask %d unknown %d dynamic %u skipped %u batches %u\n",
+				cascadeIndex, rb_sunMaskActive, rb_sunUnknown, rb_sunTriangles, rb_sunSkipped, rb_sunBatches );
+		// Invalidate only the complete-atlas shortcut, never the static tiles.
+		if ( rb_sunBatches ) cacheable = qfalse;
+		rb_sunMaskActive = qfalse;
+#endif
+		RB_EndCSMWrites( cascadeIndex );
 	}
-
 	RB_SetCSMShadowCasterDepthBias( qfalse );
 	backEnd.refdef = savedRefdef;
 	backEnd.viewParms = savedViewParms;
@@ -3042,40 +3378,19 @@ static void RB_RenderCSMShadowAtlas( drawSurf_t *drawSurfs, int numDrawSurfs )
 #endif
 }
 
-// Conservative distance interval of the transformed IQM box. Only receivers
-// use the radial split: geometry outside it can still cast into the split.
-static qboolean RB_CSMReceiverOutsideSplit( const surfaceType_t *surface, int index )
-{
-	const csmCascadePlan_t *cascade = &tr.csm.cascades[index];
-	const float inner = MAX( 0.0f, R_CSMReceiverNear( cascade, index ) - 1.0f );
-	const float outer = cascade->splitFar + 1.0f;
-	vec3_t mins, maxs, delta;
-	float minSq = 0.0f, maxSq = 0.0f;
-	int i, j;
-
-	// IQM frame bounds do not include procedural pose corrections.
-	if ( r_nocull->integer || *surface != SF_IQM || backEnd.currentEntity->iqmCorrections ||
-		!RB_DlightShadowIQMBounds( (const srfIQModel_t *)surface, mins, maxs ) ) {
-		return qfalse;
-	}
-	VectorSubtract( backEnd.or.origin, backEnd.viewParms.or.origin, delta );
-	for ( i = 0; i < 3; ++i ) {
-		float lo = delta[i], hi = delta[i], nearest, farthest;
-		for ( j = 0; j < 3; ++j ) {
-			const float axis = backEnd.or.axis[j][i];
-			lo += axis * ( axis < 0 ? maxs[j] : mins[j] );
-			hi += axis * ( axis < 0 ? mins[j] : maxs[j] );
-		}
-		nearest = MAX( 0.0f, MAX( lo, -hi ) );
-		farthest = MAX( fabsf( lo ), fabsf( hi ) );
-		minSq += nearest * nearest;
-		maxSq += farthest * farthest;
-	}
-	return maxSq < inner * inner || minSq > outer * outer;
-}
-
 static void RB_CSMShadowReceiverPass( drawSurf_t *drawSurfs, int numDrawSurfs )
 {
+	int count = numDrawSurfs;
+#ifdef RENDERER_GLX
+	const int64_t receiverStart = (r_speeds->integer == 7 && ri.Microseconds) ? ri.Microseconds() : 0;
+#ifdef USE_VBO
+	int interiorTris[CSM_MAX_CASCADES], otherTris[CSM_MAX_CASCADES];
+#endif
+	const qboolean planned = rb_sunSource == drawSurfs && rb_sunSourceCount == numDrawSurfs &&
+		drawSurfs && r_glxSunPlan->integer && r_csmFastPath->integer && r_glxCsmReceiverFastPath->integer;
+#else
+	const qboolean planned = qfalse;
+#endif
 	const csmCascadePlan_t *cascade;
 	viewParms_t savedViewParms;
 	orientationr_t savedOr;
@@ -3089,10 +3404,17 @@ static void RB_CSMShadowReceiverPass( drawSurf_t *drawSurfs, int numDrawSurfs )
 				!tr.shadowManager.csmAtlasPublication.published ) ) ||
 		!tr.csm.enabled ||
 		( !tr.shadowManager.planned && !FBO_CSMShadowsReady() ) ||
-		RB_CSMShadowCountDrawSurfs( drawSurfs, numDrawSurfs ) <= 0 ) {
+		( !planned && !RB_CSMHasDrawSurfs( drawSurfs, numDrawSurfs ) ) ) {
 		return;
 	}
 
+#ifdef RENDERER_GLX
+	if ( planned ) count = rb_sunReceiverCount;
+#endif
+	GLX_CompatBeginGpuPassTimer( GLX_GPU_PASS_CSM_RECEIVER );
+#if defined( RENDERER_GLX ) && defined( USE_VBO )
+	VBO_UnBind();
+#endif
 	savedViewParms = backEnd.viewParms;
 	savedOr = backEnd.or;
 	savedEntity = backEnd.currentEntity;
@@ -3106,22 +3428,46 @@ static void RB_CSMShadowReceiverPass( drawSurf_t *drawSurfs, int numDrawSurfs )
 		int i;
 		qboolean surfaceActive = qfalse;
 
+#ifdef RENDERER_GLX
+		const qboolean fast = r_glxCsmReceiverFastPath->integer && r_csmFastPath->integer;
+#ifdef USE_VBO
+		int worldIndexes = 0;
+		int worldInterior = 0;
+#endif
+		float inner, outer;
+#endif
 		cascade = &tr.csm.cascades[cascadeIndex];
+#ifdef RENDERER_GLX
+		inner = MAX( 0.0f, R_CSMReceiverNear( cascade, cascadeIndex ) - 1.0f );
+		outer = cascade->splitFar + 1.0f;
+		// Local program constants are valid only within this view and split.
+		rb_movingRejected = 0;
+		tess.csmReceiverParamsSet = qfalse;
+#endif
 		currentEntityNum = -1;
-		for ( i = 0; i < numDrawSurfs; i++ ) {
-			drawSurf_t *drawSurf = &drawSurfs[i];
+		for ( i = 0; i < count; i++ ) {
+			drawSurf_t *drawSurf;
 			shader_t *shader;
 			int entityNum;
 			int fogNum;
 			int dlighted;
-
-			if ( drawSurf->flags & DSF_SHADOW_CASTER_ONLY ) {
-				continue;
-			}
-			R_DecomposeSort( drawSurf->sort, &entityNum, &shader, &fogNum, &dlighted );
-			if ( !RB_CSMShadowEntityAllowed( entityNum ) ||
-				!RB_CSMShadowSurfaceAllowed( shader, drawSurf->surface ) ) {
-				continue;
+#ifdef RENDERER_GLX
+			qboolean validInterior = qfalse;
+			if ( planned ) {
+				const glxSunReceiver_t *item = &rb_sunReceivers[i];
+				if ( !(item->splits & (1u << cascadeIndex)) ) continue;
+				drawSurf = &drawSurfs[item->surface];
+				entityNum = item->entity;
+				shader = item->shader;
+				validInterior = (item->interior & (1u << cascadeIndex)) != 0;
+			} else
+#endif
+			{
+				drawSurf = &drawSurfs[i];
+				if ( drawSurf->flags & DSF_SHADOW_CASTER_ONLY ) continue;
+				R_DecomposeSort( drawSurf->sort, &entityNum, &shader, &fogNum, &dlighted );
+				if ( !RB_CSMShadowEntityAllowed( entityNum ) ||
+					!RB_CSMShadowSurfaceAllowed( shader, drawSurf->surface ) ) continue;
 			}
 
 			if ( entityNum != currentEntityNum ) {
@@ -3135,13 +3481,42 @@ static void RB_CSMShadowReceiverPass( drawSurf_t *drawSurfs, int numDrawSurfs )
 				currentEntityNum = entityNum;
 			}
 
-			if ( r_csmFastPath->integer && !shader->numDeforms &&
+			if ( !planned && r_csmFastPath->integer && !shader->numDeforms && !shader->remappedShader &&
 				RB_CSMReceiverOutsideSplit( drawSurf->surface, cascadeIndex ) ) {
 				continue;
 			}
-			if ( entityNum == REFENTITYNUM_WORLD &&
-				RB_CSMShadowSurfaceCulledForCascade( drawSurf->surface, &backEnd.or, cascade ) ) {
-				continue;
+			if ( entityNum == REFENTITYNUM_WORLD ) {
+				if ( R_BakedSunBackface( drawSurf->surface, shader, savedViewParms.or.origin ) ) continue;
+#ifdef RENDERER_GLX
+				if ( fast && !shader->numDeforms && !shader->remappedShader ) {
+					// The multi-split plan predates the final caster draws.
+					// Filter it against the completed tile, including on atlas hits.
+					if ( planned && rb_movingMasks[cascadeIndex].cascade &&
+							!r_nocull->integer && !r_shadowCorrectness->integer ) {
+						vec3_t mins, maxs;
+						if ( RB_DlightShadowSurfaceBounds( drawSurf->surface, mins, maxs ) &&
+							RB_OutsideMovingCasters( cascade, mins, maxs ) ) continue;
+					}
+					if ( !planned && RB_CSMWorldReceiverCulled( drawSurf->surface, cascade,
+						inner * inner, outer * outer ) ) {
+						continue;
+					}
+#ifdef USE_VBO
+					// Use precisely the positions drawn by the opaque VBO pass.
+					// Deformed, remapped and nonresident surfaces stay on tess.
+					const qboolean interior = r_glxSunInterior->integer && validInterior;
+					if ( r_vbo->integer && shader->isStaticShader && !shader->remappedShader &&
+						VBO_QueueCSMWorld( shader, VBO_WorldSurfaceItemIndex( drawSurf->surface ),
+							&worldIndexes, &worldInterior, interior ) ) {
+						worldSurfaces++;
+						continue;
+					}
+#endif
+				} else
+#endif
+				if ( !planned && RB_CSMShadowSurfaceCulledForCascade( drawSurf->surface, &backEnd.or, cascade ) ) {
+					continue;
+				}
 			}
 
 			if ( !surfaceActive ) {
@@ -3165,8 +3540,31 @@ static void RB_CSMShadowReceiverPass( drawSurf_t *drawSurfs, int numDrawSurfs )
 			tess.csmShadowPass = qfalse;
 		}
 
+#if defined( RENDERER_GLX ) && defined( USE_VBO )
+		// All opaque receivers multiply at equal depth, without depth writes.
+		// Submit the fixed world once, before advancing to the next split.
+		if ( worldIndexes ) {
+			RB_SetCSMShadowEntity( REFENTITYNUM_WORLD, &savedViewParms, originalTime );
+			tess.csmCascade = cascadeIndex;
+			ARB_CSMShadowPass( worldIndexes );
+		}
+		if ( worldInterior ) {
+			RB_SetCSMShadowEntity( REFENTITYNUM_WORLD, &savedViewParms, originalTime );
+			tess.csmCascade = cascadeIndex;
+			ARB_CSMInteriorPass( worldInterior );
+		}
+		if ( receiverStart ) {
+			interiorTris[cascadeIndex] = worldInterior / 3;
+			otherTris[cascadeIndex] = worldIndexes / 3;
+		}
+#endif
 		backEnd.pc.c_csmShadowReceiverWorldSurfaces += worldSurfaces;
 		backEnd.pc.c_csmShadowReceiverEntitySurfaces += entitySurfaces;
+#ifdef RENDERER_GLX
+		if ( r_speeds->integer == 7 && rb_movingMasks[cascadeIndex].cascade )
+			ri.Printf( PRINT_ALL, "CSM moving coverage %d: rejected %u, world %d, entities %d\n",
+				cascadeIndex, rb_movingRejected, worldSurfaces, entitySurfaces );
+#endif
 	}
 
 	backEnd.viewParms = savedViewParms;
@@ -3175,6 +3573,19 @@ static void RB_CSMShadowReceiverPass( drawSurf_t *drawSurfs, int numDrawSurfs )
 	backEnd.refdef.floatTime = originalTime;
 	qglLoadMatrixf( backEnd.or.modelMatrix );
 	GL_ProgramDisable();
+	GLX_CompatEndGpuPassTimer( GLX_GPU_PASS_CSM_RECEIVER );
+#ifdef RENDERER_GLX
+	if ( receiverStart ) {
+		ri.Printf( PRINT_ALL, "glx: sun CPU plan %d mask %lld us receiver %lld us hits %u surfaces %d\n",
+			r_glxSunPlan->integer, (long long)rb_sunMaskUsec, (long long)(ri.Microseconds() - receiverStart),
+			planned ? rb_sunHits : 0u, numDrawSurfs );
+#ifdef USE_VBO
+		for ( cascadeIndex = 0; cascadeIndex < tr.csm.cascadeCount; ++cascadeIndex )
+			ri.Printf( PRINT_ALL, "glx: sun world %d interior %d other %d\n",
+				cascadeIndex, interiorTris[cascadeIndex], otherTris[cascadeIndex] );
+#endif
+	}
+#endif
 }
 
 static void RB_SetDlightShadowCasterEntity( int entityNum, double originalTime )
@@ -3198,7 +3609,7 @@ static void RB_SetDlightShadowCasterEntity( int entityNum, double originalTime )
 	qglLoadMatrixf( backEnd.or.modelMatrix );
 }
 
-static int RB_RenderDlightShadowCasters( const dlight_t *dl )
+static int RB_RenderDlightShadowCasters( const dlight_t *dl, int face )
 {
 	const litSurf_t *litSurf;
 	shader_t *shader;
@@ -3222,21 +3633,49 @@ static int RB_RenderDlightShadowCasters( const dlight_t *dl )
 	currentCullType = CT_TWO_SIDED;
 	chainIndex = -1;
 
-	for ( litSurf = dl->head; litSurf; litSurf = litSurf->next ) {
+	for ( litSurf = dl->head; ; ) {
 		chainIndex++;
-		if ( !( litSurf->flags & LSF_SHADOW_CASTER_ONLY ) ) {
-			continue;
+		if ( rb_pointList.active ) {
+			const pointCaster_t *item;
+			if ( chainIndex >= rb_pointList.count ) {
+				break;
+			}
+			item = &rb_pointList.casters[chainIndex];
+			if ( !(item->faces & (1u << face)) ) {
+				continue;
+			}
+			litSurf = item->surf;
+			entityNum = item->entityNum;
+			shader = item->shader;
+			casterShader = RB_DlightShadowEffectiveShader( shader );
+		} else {
+			if ( chainIndex ) {
+				litSurf = litSurf->next;
+			}
+			if ( !litSurf ) {
+				break;
+			}
+			if ( !( litSurf->flags & LSF_SHADOW_CASTER_ONLY ) ) {
+				continue;
+			}
+			R_DecomposeLitSort( litSurf->sort, &entityNum, &shader, &fogNum );
+			if ( !RB_DlightShadowEntityCasterAllowed( entityNum ) ) {
+				continue;
+			}
+			if ( !RB_DlightShadowCasterAllowed( shader, litSurf->surface ) ) {
+				continue;
+			}
+			casterShader = RB_DlightShadowEffectiveShader( shader );
 		}
-		R_DecomposeLitSort( litSurf->sort, &entityNum, &shader, &fogNum );
-		if ( !RB_DlightShadowEntityCasterAllowed( entityNum ) ) {
-			continue;
-		}
-		if ( !RB_DlightShadowCasterAllowed( shader, litSurf->surface ) ) {
-			continue;
-		}
-		casterShader = RB_DlightShadowEffectiveShader( shader );
 
 		if ( entityNum != currentEntityNum ) {
+#if defined( RENDERER_GLX ) && defined( USE_VBO )
+			// Complete world ranges before changing the model matrix, even
+			// if the next entity will be culled on this cube face.
+			if ( vboCasterBound ) {
+				VBO_FlushPointCasters();
+			}
+#endif
 			if ( surfaceActive ) {
 				RB_EndSurface();
 				backEnd.pc.c_dlightShadowAtlasBatches++;
@@ -3248,7 +3687,7 @@ static int RB_RenderDlightShadowCasters( const dlight_t *dl )
 			currentEntityNum = entityNum;
 		}
 
-		if ( RB_DlightShadowSurfaceCulledForOrientationMemo( litSurf->surface, &backEnd.or,
+		if ( !rb_pointList.active && RB_DlightShadowSurfaceCulledForOrientationMemo( litSurf->surface, &backEnd.or,
 			entityNum, chainIndex ) ) {
 			continue;
 		}
@@ -3278,6 +3717,14 @@ static int RB_RenderDlightShadowCasters( const dlight_t *dl )
 					vboCasterBound = qtrue;
 				}
 				if ( vboCasterBound ) {
+#ifdef RENDERER_GLX
+					if ( r_glxLightShadowFastPath->integer &&
+						VBO_QueuePointCaster( shader, itemIndex, casterShader->cullType ) ) {
+						surfaces++;
+						continue;
+					}
+					VBO_FlushPointCasters();
+#endif
 					GL_Cull( casterShader->cullType );
 				}
 				if ( vboCasterBound && VBO_DrawDepthCasterItem( shader, itemIndex ) ) {
@@ -3766,20 +4213,32 @@ static void RB_RenderDlightShadowAtlas( void )
 
 		RB_DlightShadowCasterBoundsMemoReset();
 		cacheSignature = 0;
+		RB_BeginPointList( dl, plan, atlasHeight );
 		cacheable = RB_DlightShadowCacheSignature( dl, plan, &cacheSignature );
+		if ( !cacheable ) {
+			rb_pointList.active = qfalse;
+		}
 		lightRendered = qfalse;
 		for ( face = 0; face < DLIGHT_SHADOW_FACES; face++ ) {
 			viewParms_t shadowParms;
 			qboolean shadowParmsBuilt;
 			int surfaces;
 
+			const qboolean moving = (rb_pointList.moving & (1u << face)) != 0;
+			const qboolean faceCacheable = cacheable && !moving;
+			backEnd.pc.c_pointFacesTotal++;
+			backEnd.pc.c_pointFacesMoving += moving;
 			shadowParmsBuilt = qfalse;
-			if ( correctnessMode ) {
+			if ( rb_pointList.active ) {
+				shadowParms = rb_pointList.views[face];
+				shadowParmsBuilt = qtrue;
+			} else if ( correctnessMode ) {
 				RB_BuildDlightShadowView( dl, plan, face, atlasHeight, &shadowParms );
 				shadowParmsBuilt = qtrue;
 			}
 
-			if ( cacheable && RB_DlightShadowCacheLookup( dl, plan, face, cacheSignature, atlasGeneration ) ) {
+			if ( faceCacheable && RB_DlightShadowCacheLookup( dl, plan, face, cacheSignature, atlasGeneration ) ) {
+				backEnd.pc.c_pointFacesReused++;
 				if ( correctnessMode ) {
 					RB_RecordShadowCorrectnessFace( dl, plan, face,
 						tr.shadowManager.dlightAtlasWidth, atlasHeight, atlasGeneration,
@@ -3797,8 +4256,8 @@ static void RB_RenderDlightShadowAtlas( void )
 
 			// The render pass itself establishes whether the face has any visible casters,
 			// which avoids a second full lit-surface walk before drawing the face.
-			surfaces = RB_RenderDlightShadowCasters( dl );
-			if ( cacheable ) {
+			surfaces = RB_RenderDlightShadowCasters( dl, face );
+			if ( faceCacheable ) {
 				RB_DlightShadowCacheStore( dl, plan, face, cacheSignature, atlasGeneration );
 			} else {
 				RB_DlightShadowCacheInvalidate( dl, plan, face );
@@ -3817,7 +4276,6 @@ static void RB_RenderDlightShadowAtlas( void )
 			backEnd.pc.c_dlightShadowAtlasSurfaces += surfaces;
 		}
 	}
-
 	RB_SetDlightShadowCasterDepthBias( qfalse );
 	backEnd.refdef = savedRefdef;
 	backEnd.viewParms = savedViewParms;
@@ -4096,7 +4554,7 @@ static qboolean RB_CanPreparePostProcessForHud( void ) {
 		return qfalse;
 	}
 	// Keep scaled and capture frames on the FBO path; HUD viewports are in render-size coordinates.
-	if ( windowAdjusted || backEnd.screenshotMask || ri.CL_IsMinimized() ) {
+	if ( windowAdjusted || backEnd.screenshotMask || R_PostProcessMinimized() ) {
 		return qfalse;
 	}
 	return qtrue;
@@ -4172,8 +4630,26 @@ static const void *RB_DrawSurfs( const void *data ) {
 	VBO_UnBind();
 #endif
 
+	RB_StencilProfileView();
+#ifdef RENDERER_GLX
+	RB_ResetIQMPoses();
 #ifdef USE_PMLIGHT
+	rb_sunSource = NULL;
+	rb_sunMaskUsec = 0;
+#endif
+#endif
+#ifdef USE_PMLIGHT
+#if defined(RENDERER_GLX) && defined(_WIN64)
+	if ( tr.csm.enabled || RB_DlightShadowsNeeded() ||
+		( r_stencilIQM->integer && r_shadows->integer == 2 && glConfig.stencilBits >= 4 ) ) {
+		RB_PrepareIQMSkins( cmd->drawSurfs, cmd->numDrawSurfs );
+	}
+#endif
+	// GLX depth programs apply their own bias per draw. The same unbiased
+	// IQM pose and section order can span sun, point and spot atlases.
+	RB_ShadowBindingScope( qtrue );
 	RB_RunScheduledShadowManagerPreMainPasses( cmd->drawSurfs, cmd->numDrawSurfs );
+	RB_ShadowBindingScope( qfalse );
 #endif
 
 	// clear the z buffer, set the modelview, etc
@@ -4213,7 +4689,7 @@ static const void *RB_DrawSurfs( const void *data ) {
 	}
 
 	if ( !worldCelOutlineDrawn ) {
-		RB_DrawWorldCelOutlineForScene( &worldCelOutlineDrawn );
+		RB_DrawOpaqueDepthEffects( &worldCelOutlineDrawn );
 	}
 #endif
 
@@ -4638,6 +5114,9 @@ static qboolean RB_TakeCubemapScreenshot( int faceIndex, int x, int y, int size,
 static const void *RB_SwapBuffers( const void *data ) {
 
 	const swapBuffersCommand_t	*cmd;
+#ifdef RENDERER_GLX
+	const int64_t resolve = ( r_speeds->integer == 7 && ri.Microseconds ) ? ri.Microseconds() : 0;
+#endif
 
 	// finish any 2D drawing if needed
 	RB_EndSurface();
@@ -4732,7 +5211,22 @@ static const void *RB_SwapBuffers( const void *data ) {
 		}
 	}
 
-	ri.GLimp_EndFrame();
+#ifdef RENDERER_GLX
+	if ( r_speeds->integer == 7 && ri.Microseconds ) {
+		const int64_t start = ri.Microseconds();
+		ri.GLimp_EndFrame();
+		// Record both intervals before printing. Resolve is part of pre-swap.
+		const int64_t end = ri.Microseconds();
+		ri.Printf( PRINT_ALL, "glx: swap CPU %.3f ms\n", ( end - start ) * 0.001 );
+		if ( backEnd.glxFrameStart && resolve ) {
+			ri.Printf( PRINT_ALL, "glx: pre-swap CPU %.3f ms incl. resolve %.3f ms\n",
+				( start - backEnd.glxFrameStart ) * 0.001, ( start - resolve ) * 0.001 );
+		}
+	} else
+#endif
+	{
+		ri.GLimp_EndFrame();
+	}
 
 #ifdef USE_FBO
 	FBO_BindMain();

@@ -20,9 +20,12 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 #include "tr_local.h"
+#include "../renderercommon/tr_baked_lighting.h"
 
 backEndData_t	*backEndData;
 backEndState_t	backEnd;
+
+#include "../renderercommon/tr_stencil_profile.h"
 
 #ifndef USE_VULKAN
 static const float s_flipMatrix[16] = {
@@ -603,22 +606,30 @@ static qboolean RB_ShadowManagerPreMainPass( shadowManagerPass_t pass )
 static void RB_RunShadowManagerPass( shadowManagerPass_t pass,
 	drawSurf_t *drawSurfs, int numDrawSurfs )
 {
+	const qboolean measure = r_speeds->integer == 7;
+	const uint32_t first = measure ? vk_geometry_bytes() : 0;
+	vk_geometry_pass_t category;
 	switch ( pass ) {
 		case SHADOW_MANAGER_PASS_CSM_ATLAS:
+			category = VK_GEO_CSM;
 			RB_RenderCSMShadowAtlas( drawSurfs, numDrawSurfs );
 			break;
 		case SHADOW_MANAGER_PASS_POINT_ATLAS:
+			category = VK_GEO_POINT;
 			RB_RenderDlightShadowAtlas();
 			break;
 		case SHADOW_MANAGER_PASS_SPOT_ATLAS:
+			category = VK_GEO_SPOT;
 			RB_RenderSpotShadowAtlas( drawSurfs, numDrawSurfs );
 			break;
 		case SHADOW_MANAGER_PASS_CSM_RECEIVER:
+			category = VK_GEO_RECEIVER;
 			RB_CSMShadowReceiverPass( drawSurfs, numDrawSurfs );
 			break;
 		default:
-			break;
+			return;
 	}
+	if ( measure ) vk.cmd->pass_bytes[category] += vk_geometry_bytes() - first;
 }
 
 static void RB_RunScheduledShadowManagerPass( shadowManagerPass_t pass,
@@ -731,6 +742,7 @@ RB_RenderDrawSurfList
 */
 static qboolean RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 	shader_t		*shader, *oldShader;
+	qboolean		timingStencil = qfalse;
 	int				fogNum;
 	int				entityNum, oldEntityNum;
 	int				dlighted;
@@ -807,6 +819,7 @@ static qboolean RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs )
 			RB_EndSurface();
 			vk_copy_depth_fade();
 			depthFadeSnapshot = qtrue;
+			vk_draw_ssao();
 			oldShader = NULL;
 			oldSort = MAX_UINT;
 			oldEntityNum = -1;
@@ -821,6 +834,10 @@ static qboolean RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs )
 			//if ( oldShader != NULL ) {
 				RB_EndSurface();
 			//}
+			if ( timingStencil && shader != tr.shadowShader ) {
+				vk_light_timestamp( "stencil end" );
+				timingStencil = qfalse;
+			}
 #ifdef USE_PMLIGHT
 			#define INSERT_POINT SS_FOG
 			if ( backEnd.refdef.numLitSurfs && oldShaderSort < INSERT_POINT && shader->sort >= INSERT_POINT ) {
@@ -878,6 +895,12 @@ static qboolean RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs )
 				liquidSnapshotPending = qfalse;
 			}
 #endif
+			// Share a timestamp pair across the sorted stencil batches. The
+			// fullscreen resolve and other shader sorts are outside the pair.
+			if ( rb_stencilProfile && !timingStencil && shader == tr.shadowShader && r_speeds->integer == 7 ) {
+				vk_light_timestamp( "stencil begin" );
+				timingStencil = qtrue;
+			}
 			RB_BeginSurface( shader, fogNum );
 			oldShader = shader;
 		}
@@ -1001,6 +1024,14 @@ static qboolean RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs )
 	// draw the contents of the last shader batch
 	if ( oldShader != NULL ) {
 		RB_EndSurface();
+	}
+#ifdef USE_VULKAN
+	if ( !depthFadeSnapshot ) {
+		vk_draw_ssao();
+	}
+#endif
+	if ( timingStencil ) {
+		vk_light_timestamp( "stencil end" );
 	}
 
 #ifdef USE_PMLIGHT
@@ -1952,7 +1983,6 @@ static qboolean RB_DlightShadowSurfaceBounds( const surfaceType_t *surface, vec3
 	const srfSurfaceFace_t *face;
 	const srfGridMesh_t *grid;
 	const srfTriangles_t *triangles;
-	int i;
 
 	if ( !surface ) {
 		return qfalse;
@@ -1964,10 +1994,8 @@ static qboolean RB_DlightShadowSurfaceBounds( const surfaceType_t *surface, vec3
 			if ( face->numPoints <= 0 ) {
 				return qfalse;
 			}
-			ClearBounds( mins, maxs );
-			for ( i = 0; i < face->numPoints; i++ ) {
-				AddPointToBounds( face->points[i], mins, maxs );
-			}
+			VectorCopy( face->bounds[0], mins );
+			VectorCopy( face->bounds[1], maxs );
 			return qtrue;
 		case SF_GRID:
 			grid = (const srfGridMesh_t *)surface;
@@ -2230,6 +2258,8 @@ static uint64_t RB_DlightShadowCacheHash64String( uint64_t hash, const char *val
 	return RB_DlightShadowCacheHash64UInt( hash, 0 );
 }
 
+#include "../renderercommon/tr_point_shadow_list.h"
+
 static qboolean RB_DlightShadowCacheSignature( const dlight_t *dl,
 	const shadowPointLightPlan_t *plan, uint64_t *signature )
 {
@@ -2283,8 +2313,14 @@ static qboolean RB_DlightShadowCacheSignature( const dlight_t *dl,
 			continue;
 		}
 		casterShader = RB_DlightShadowEffectiveShader( shader );
-		if ( entityNum != REFENTITYNUM_WORLD ) {
+		if ( rb_pointList.active && !RB_QueuePointCaster( litSurf, shader, entityNum ) ) {
 			return qfalse;
+		}
+		if ( entityNum != REFENTITYNUM_WORLD ) {
+			if ( !rb_pointList.active ) {
+				return qfalse;
+			}
+			continue;
 		}
 
 		hash = RB_DlightShadowCacheHash64UInt( hash, litSurf->sort );
@@ -2372,6 +2408,25 @@ typedef struct {
 } csmShadowCache_t;
 
 static csmShadowCache_t rb_csmShadowCache;
+static struct {
+	unsigned int generation, settings;
+	csmCascadePlan_t cascade;
+	int surfaces;
+	qboolean valid;
+} rb_csmWorldTiles[CSM_MAX_CASCADES];
+
+#include "../renderercommon/tr_csm_moving_mask.h"
+#include "../renderercommon/tr_shadow_restore.h"
+
+void RB_InvalidateCSMWorld( void )
+{
+	Com_Memset( rb_csmWrites, 0, sizeof( rb_csmWrites ) );
+	Com_Memset( rb_movingMasks, 0, sizeof( rb_movingMasks ) );
+	rb_recordMask = NULL;
+	rb_csmPending.size = 0;
+	Com_Memset( rb_csmWorldTiles, 0, sizeof( rb_csmWorldTiles ) );
+	rb_csmShadowCache.valid = qfalse;
+}
 
 static qboolean RB_CSMShadowEntityAllowed( int entityNum )
 {
@@ -2433,6 +2488,9 @@ static qboolean RB_CSMShadowSurfaceAllowed( const shader_t *shader, const surfac
 	}
 }
 
+#include "../renderercommon/tr_csm_bounds.h"
+#undef RB_CSM_MOVING_MASK
+
 static qboolean RB_CSMShadowSurfaceCulledForCascade( const surfaceType_t *surface,
 	const orientationr_t *or, const csmCascadePlan_t *cascade )
 {
@@ -2446,6 +2504,9 @@ static qboolean RB_CSMShadowSurfaceCulledForCascade( const surfaceType_t *surfac
 	if ( r_nocull->integer || !or || !cascade ||
 		!RB_DlightShadowSurfaceBounds( surface, mins, maxs ) ) {
 		return qfalse;
+	}
+	if ( backEnd.currentEntity == &tr.worldEntity && or == &backEnd.or ) {
+		return RB_CSMWorldBoxCulled( mins, maxs, cascade );
 	}
 
 	for ( i = 0; i < 8; i++ ) {
@@ -2486,42 +2547,32 @@ static qboolean RB_CSMShadowSurfaceCulledForCascade( const surfaceType_t *surfac
 	return qfalse;
 }
 
-static qboolean RB_CSMShadowDrawSurfAllowed( const drawSurf_t *drawSurf, int *entityNum )
+#include "../renderercommon/tr_csm_iqm.h"
+
+static qboolean RB_CSMStaticSurface( int entityNum, const shader_t *shader, surfaceType_t type )
 {
-	shader_t *shader;
-	int fogNum;
-	int dlighted;
-
-	if ( !drawSurf || !drawSurf->surface ) {
-		return qfalse;
-	}
-
-	R_DecomposeSort( drawSurf->sort, entityNum, &shader, &fogNum, &dlighted );
-	return ( RB_CSMShadowEntityAllowed( *entityNum ) &&
-		RB_CSMShadowSurfaceAllowed( shader, drawSurf->surface ) ) ? qtrue : qfalse;
+	return entityNum == REFENTITYNUM_WORLD && !shader->numDeforms &&
+		( type == SF_FACE || type == SF_GRID || type == SF_TRIANGLES );
 }
 
-static int RB_CSMShadowCountDrawSurfs( drawSurf_t *drawSurfs, int numDrawSurfs )
+static const bmodel_t *RB_CSMWorld( void )
 {
-	int count = 0;
-	int entityNum;
-	int i;
-
-	for ( i = 0; i < numDrawSurfs; i++ ) {
-		if ( RB_CSMShadowDrawSurfAllowed( &drawSurfs[i], &entityNum ) ) {
-			count++;
-		}
-	}
-	return count;
+	return tr.world && tr.world->numBmodels > 0 ? &tr.world->bmodels[0] : NULL;
 }
 
-static float RB_CSMShadowCacheQuantizeDepth( float value, float texelSize )
+static unsigned int RB_CSMDepthSettings( void )
 {
-	if ( texelSize <= 0.0f ) {
-		return value;
-	}
-
-	return floorf( value / texelSize );
+	unsigned int hash;
+	hash = RB_DlightShadowCacheHashPtr( 2166136261U, RB_CSMWorld() );
+	hash = RB_DlightShadowCacheHashUInt( hash, r_csmFastPath->integer );
+	hash = RB_DlightShadowCacheHashUInt( hash, r_drawworld->integer );
+	hash = RB_DlightShadowCacheHashUInt( hash, r_nocurves->integer );
+	hash = RB_DlightShadowCacheHashUInt( hash, r_nocull->integer );
+	hash = RB_DlightShadowCacheHashFloat( hash, r_lodCurveError->value );
+	hash = RB_DlightShadowCacheHashFloat( hash, tr.csm.casterSlopeBias );
+	hash = RB_DlightShadowCacheHashFloat( hash, tr.csm.casterDepthBias );
+	hash = RB_DlightShadowCacheHashFloat( hash, tr.csm.casterNormalBias );
+	return hash;
 }
 
 static qboolean RB_CSMShadowCacheSignature( drawSurf_t *drawSurfs, int numDrawSurfs,
@@ -2534,22 +2585,13 @@ static qboolean RB_CSMShadowCacheSignature( drawSurf_t *drawSurfs, int numDrawSu
 		return qfalse;
 	}
 
-	hash = 2166136261U;
+	hash = RB_CSMDepthSettings();
 	hash = RB_DlightShadowCacheHashUInt( hash, (unsigned int)tr.csm.cascadeCount );
 	hash = RB_DlightShadowCacheHashUInt( hash, (unsigned int)tr.csm.resolution );
 	for ( i = 0; i < tr.csm.cascadeCount; i++ ) {
 		const csmCascadePlan_t *cascade = &tr.csm.cascades[i];
 
-		/* R_CSMPlanCascade leaves the light-depth bounds unsnapped, so they
-		   drift with every camera move; hash them at texel granularity so
-		   sub-texel drift still reuses the cached atlas. The doubled depth
-		   extent keeps that <1 texel of staleness harmless to receivers. */
-		hash = RB_DlightShadowCacheHashFloat( hash,
-			RB_CSMShadowCacheQuantizeDepth( cascade->bounds[0][0], cascade->texelSize ) );
-		hash = RB_DlightShadowCacheHashFloat( hash,
-			RB_CSMShadowCacheQuantizeDepth( cascade->bounds[1][0], cascade->texelSize ) );
-
-		for ( j = 1; j < 3; j++ ) {
+		for ( j = 0; j < 3; j++ ) {
 			hash = RB_DlightShadowCacheHashFloat( hash, cascade->bounds[0][j] );
 			hash = RB_DlightShadowCacheHashFloat( hash, cascade->bounds[1][j] );
 		}
@@ -2571,7 +2613,8 @@ static qboolean RB_CSMShadowCacheSignature( drawSurf_t *drawSurfs, int numDrawSu
 
 		R_DecomposeSort( drawSurf->sort, &entityNum, &shader, &fogNum, &dlighted );
 		if ( !RB_CSMShadowEntityAllowed( entityNum ) ||
-			!RB_CSMShadowSurfaceAllowed( shader, drawSurf->surface ) ) {
+			!RB_CSMShadowSurfaceAllowed( shader, drawSurf->surface ) ||
+			( RB_CSMWorld() && RB_CSMStaticSurface( entityNum, shader, *drawSurf->surface ) ) ) {
 			continue;
 		}
 		if ( shader->numDeforms > 0 ) {
@@ -2583,6 +2626,11 @@ static qboolean RB_CSMShadowCacheSignature( drawSurf_t *drawSurfs, int numDrawSu
 		hash = RB_DlightShadowCacheHashUInt( hash, (unsigned int)entityNum );
 		if ( entityNum != REFENTITYNUM_WORLD ) {
 			ent = &backEnd.refdef.entities[entityNum];
+			// A correction can change while frame and interpolation stay fixed.
+			// The separate static BSP tiles can still be reused in this case.
+			if ( ent->iqmCorrections ) {
+				return qfalse;
+			}
 			hash = RB_DlightShadowCacheHashUInt( hash, (unsigned int)ent->e.hModel );
 			hash = RB_DlightShadowCacheHashUInt( hash, (unsigned int)ent->e.frame );
 			hash = RB_DlightShadowCacheHashUInt( hash, (unsigned int)ent->e.oldframe );
@@ -2698,6 +2746,41 @@ static void RB_SetCSMShadowEntity( int entityNum, const viewParms_t *viewParms, 
 	vk_update_mvp( NULL );
 }
 
+// Only BSP submodel zero is fixed. The camera draw list excludes surfaces
+// behind the viewer, back faces and entire invisible leaves, all of which
+// can block sunlight. Use it for receivers, never for fixed world depth.
+static int RB_RenderCSMWorld( const bmodel_t *world, const csmCascadePlan_t *cascade, double originalTime )
+{
+	int i, count = 0;
+
+	if ( !r_drawworld->integer ) {
+		return 0;
+	}
+	RB_SetCSMShadowEntity( REFENTITYNUM_WORLD, &backEnd.viewParms, originalTime );
+	for ( i = 0; i < world->numSurfaces; ++i ) {
+		const msurface_t *surf = world->firstSurface + i;
+		if ( !RB_CSMShadowSurfaceAllowed( surf->shader, surf->data ) ||
+			!RB_CSMStaticSurface( REFENTITYNUM_WORLD, surf->shader, *surf->data ) ||
+			( *surf->data == SF_GRID && r_nocurves->integer ) ||
+			RB_CSMShadowSurfaceCulledForCascade( surf->data, &backEnd.or, cascade ) ) {
+			continue;
+		}
+		if ( !count ) {
+			RB_BeginSurface( tr.defaultShader, 0 );
+			tess.allowVBO = qfalse;
+			tess.csmCasterPass = qtrue;
+		}
+		rb_surfaceTable[ *surf->data ]( surf->data );
+		++count;
+	}
+	if ( count ) {
+		RB_EndSurface();
+		tess.csmCasterPass = qfalse;
+	}
+	backEnd.pc.c_csmShadowAtlasSurfaces += count;
+	return count;
+}
+
 static int RB_RenderCSMShadowCascade( drawSurf_t *drawSurfs, int numDrawSurfs,
 	const csmCascadePlan_t *cascade, double originalTime )
 {
@@ -2711,14 +2794,26 @@ static int RB_RenderCSMShadowCascade( drawSurf_t *drawSurfs, int numDrawSurfs,
 	for ( i = 0; i < numDrawSurfs; i++ ) {
 		drawSurf_t *drawSurf = &drawSurfs[i];
 		shader_t *shader;
+		csmIQMCaster_t *caster = NULL;
 		int entityNum;
 		int fogNum;
 		int dlighted;
 
 		R_DecomposeSort( drawSurf->sort, &entityNum, &shader, &fogNum, &dlighted );
 		if ( !RB_CSMShadowEntityAllowed( entityNum ) ||
-			!RB_CSMShadowSurfaceAllowed( shader, drawSurf->surface ) ) {
+			!RB_CSMShadowSurfaceAllowed( shader, drawSurf->surface ) ||
+			( RB_CSMWorld() && RB_CSMStaticSurface( entityNum, shader, *drawSurf->surface ) ) ) {
 			continue;
+		}
+
+		if ( entityNum != REFENTITYNUM_WORLD && *drawSurf->surface == SF_IQM ) {
+			csmIQMCaster_t *entry = &rb_csmIQMCasters[entityNum];
+			if ( entry->depth && !entry->missing ) {
+				if ( entry->drawn == cascade ) {
+					continue;
+				}
+				caster = entry;
+			}
 		}
 
 		if ( entityNum != currentEntityNum ) {
@@ -2733,7 +2828,9 @@ static int RB_RenderCSMShadowCascade( drawSurf_t *drawSurfs, int numDrawSurfs,
 			currentEntityNum = entityNum;
 		}
 
-		if ( RB_CSMShadowSurfaceCulledForCascade( drawSurf->surface, &casterOr, cascade ) ) {
+		// Do not use uncorrected animation bounds for procedural poses.
+		if ( !( *drawSurf->surface == SF_IQM && backEnd.currentEntity->iqmCorrections ) &&
+			RB_CSMShadowSurfaceCulledForCascade( drawSurf->surface, &casterOr, cascade ) ) {
 			continue;
 		}
 
@@ -2744,8 +2841,17 @@ static int RB_RenderCSMShadowCascade( drawSurf_t *drawSurfs, int numDrawSurfs,
 			surfaceActive = qtrue;
 		}
 
-		rb_surfaceTable[ *drawSurf->surface ]( drawSurf->surface );
-		surfaces++;
+		if ( caster ) {
+			int part;
+			caster->drawn = cascade;
+			for ( part = 0; part < caster->depth->num_surfaces; ++part ) {
+				rb_surfaceTable[SF_IQM]( &caster->depth->surfaces[part].surfaceType );
+			}
+			surfaces += caster->depth->num_surfaces;
+		} else {
+			rb_surfaceTable[ *drawSurf->surface ]( drawSurf->surface );
+			surfaces++;
+		}
 	}
 
 	if ( surfaceActive ) {
@@ -2773,13 +2879,15 @@ static void RB_RenderCSMShadowAtlas( drawSurf_t *drawSurfs, int numDrawSurfs )
 	int startMsec;
 	int cascadeIndex;
 	int surfaces;
+	unsigned int settings, dirty = 0;
+	qboolean split;
 	double originalTime;
 
 	if ( ( tr.shadowManager.planned &&
 			!R_ShadowManagerPassScheduled( &tr.shadowManager,
 				SHADOW_MANAGER_PASS_CSM_ATLAS ) ) ||
 		!tr.csm.enabled || !vk_csm_shadow_atlas_available() ||
-		RB_CSMShadowCountDrawSurfs( drawSurfs, numDrawSurfs ) <= 0 ) {
+		!RB_CSMHasDrawSurfs( drawSurfs, numDrawSurfs ) ) {
 		return;
 	}
 
@@ -2801,11 +2909,29 @@ static void RB_RenderCSMShadowAtlas( drawSurf_t *drawSurfs, int numDrawSurfs )
 	}
 
 	RB_EndSurface();
-	if ( !vk_begin_csm_shadow_render_pass() ) {
+	split = !R_BakedSunActive() && vk_csm_world_available();
+	settings = RB_CSMDepthSettings();
+	if ( split ) {
+		for ( cascadeIndex = 0; cascadeIndex < tr.csm.cascadeCount; ++cascadeIndex ) {
+			const csmCascadePlan_t *cascade = &tr.csm.cascades[cascadeIndex];
+			const csmCascadePlan_t *old = &rb_csmWorldTiles[cascadeIndex].cascade;
+			if ( !rb_csmWorldTiles[cascadeIndex].valid ||
+				rb_csmWorldTiles[cascadeIndex].generation != generation ||
+				rb_csmWorldTiles[cascadeIndex].settings != settings ||
+				memcmp( old->bounds, cascade->bounds, sizeof( old->bounds ) ) ||
+				memcmp( old->axis, cascade->axis, sizeof( old->axis ) ) ) {
+				rb_csmWrites[cascadeIndex].size = 0;
+				dirty |= 1u << cascadeIndex;
+			}
+		}
+	}
+	if ( !vk_begin_csm_shadow_render_pass( dirty != 0, split ) ) {
 		return;
 	}
 
 	startMsec = R_ProfileMilliseconds();
+	RB_PrepareCSMIQMCasters( drawSurfs, numDrawSurfs );
+	RB_ShadowBindingScope( qtrue );
 	savedRefdef = backEnd.refdef;
 	savedViewParms = backEnd.viewParms;
 	savedOr = backEnd.or;
@@ -2815,20 +2941,56 @@ static void RB_RenderCSMShadowAtlas( drawSurf_t *drawSurfs, int numDrawSurfs )
 	savedAllowVBO = tess.allowVBO;
 	tess.allowVBO = qfalse;
 #endif
-	backEnd.projection2D = qtrue;
-	vk_clear_depth_force( qfalse );
 	backEnd.projection2D = qfalse;
 	originalTime = backEnd.refdef.floatTime;
 	surfaces = 0;
+
+	// The static framebuffer uses LOAD. Clear just the cells that changed,
+	// then seed a separate working image before drawing animated casters.
+	if ( split ) {
+		for ( cascadeIndex = 0; cascadeIndex < tr.csm.cascadeCount; ++cascadeIndex ) {
+			if ( dirty & ( 1u << cascadeIndex ) ) {
+				viewParms_t shadowParms;
+				RB_BuildCSMShadowView( cascadeIndex, &shadowParms );
+				RB_SetCSMShadowView( &shadowParms );
+				vk_clear_csm_tile( cascadeIndex );
+				rb_csmWorldTiles[cascadeIndex].surfaces = RB_CSMWorld() ?
+					RB_RenderCSMWorld( RB_CSMWorld(), &tr.csm.cascades[cascadeIndex], originalTime ) : 0;
+				rb_csmWorldTiles[cascadeIndex].cascade = tr.csm.cascades[cascadeIndex];
+				rb_csmWorldTiles[cascadeIndex].generation = generation;
+				rb_csmWorldTiles[cascadeIndex].settings = settings;
+				rb_csmWorldTiles[cascadeIndex].valid = qtrue;
+			}
+			if ( r_speeds->integer == 7 )
+				ri.Printf( PRINT_ALL, "CSM tile %d mode %d redraw %d texel %.3f\n", cascadeIndex,
+					r_csmWorldCache->integer, !!(dirty & (1u << cascadeIndex)), tr.csm.cascades[cascadeIndex].texelSize );
+			surfaces += rb_csmWorldTiles[cascadeIndex].surfaces;
+		}
+		if ( dirty ) {
+			vk_load_csm_world();
+		}
+	} else {
+		backEnd.projection2D = qtrue;
+		vk_clear_depth_force( qfalse );
+		backEnd.projection2D = qfalse;
+	}
 
 	for ( cascadeIndex = 0; cascadeIndex < tr.csm.cascadeCount; cascadeIndex++ ) {
 		viewParms_t shadowParms;
 
 		RB_BuildCSMShadowView( cascadeIndex, &shadowParms );
 		RB_SetCSMShadowView( &shadowParms );
+		if ( !split && !R_BakedSunActive() && RB_CSMWorld() ) {
+			surfaces += RB_RenderCSMWorld( RB_CSMWorld(), &tr.csm.cascades[cascadeIndex], originalTime );
+		}
+		RB_BeginMovingMask( cascadeIndex, shadowParms.viewportWidth, qtrue );
+		RB_BeginCSMWrites( cascadeIndex, split );
 		surfaces += RB_RenderCSMShadowCascade( drawSurfs, numDrawSurfs,
 			&tr.csm.cascades[cascadeIndex], originalTime );
+		RB_EndCSMWrites( cascadeIndex );
+		rb_recordMask = NULL;
 	}
+	RB_ShadowBindingScope( qfalse );
 
 	backEnd.refdef = savedRefdef;
 	backEnd.viewParms = savedViewParms;
@@ -2870,7 +3032,7 @@ static void RB_CSMShadowReceiverPass( drawSurf_t *drawSurfs, int numDrawSurfs )
 				!tr.shadowManager.csmAtlasPublication.published ) ) ||
 		!tr.csm.enabled ||
 		( !tr.shadowManager.planned && !vk_csm_shadow_atlas_ready() ) ||
-		RB_CSMShadowCountDrawSurfs( drawSurfs, numDrawSurfs ) <= 0 ) {
+		!RB_CSMHasDrawSurfs( drawSurfs, numDrawSurfs ) ) {
 		return;
 	}
 
@@ -2885,8 +3047,12 @@ static void RB_CSMShadowReceiverPass( drawSurf_t *drawSurfs, int numDrawSurfs )
 		int worldSurfaces = 0;
 		int i;
 		qboolean surfaceActive = qfalse;
+		float inner, outer;
 
 		cascade = &tr.csm.cascades[cascadeIndex];
+		rb_movingRejected = 0;
+		inner = MAX( 0.0f, R_CSMReceiverNear( cascade, cascadeIndex ) - 1.0f );
+		outer = cascade->splitFar + 1.0f;
 		currentEntityNum = -1;
 		for ( i = 0; i < numDrawSurfs; i++ ) {
 			drawSurf_t *drawSurf = &drawSurfs[i];
@@ -2915,9 +3081,18 @@ static void RB_CSMShadowReceiverPass( drawSurf_t *drawSurfs, int numDrawSurfs )
 				currentEntityNum = entityNum;
 			}
 
-			if ( entityNum == REFENTITYNUM_WORLD &&
-				RB_CSMShadowSurfaceCulledForCascade( drawSurf->surface, &backEnd.or, cascade ) ) {
+			if ( r_csmFastPath->integer && !shader->numDeforms && !shader->remappedShader &&
+				RB_CSMReceiverOutsideSplit( drawSurf->surface, cascadeIndex ) ) {
 				continue;
+			}
+			if ( entityNum == REFENTITYNUM_WORLD ) {
+				if ( R_BakedSunBackface( drawSurf->surface, shader, savedViewParms.or.origin ) ) continue;
+				if ( r_csmFastPath->integer && !shader->numDeforms && !shader->remappedShader ) {
+					if ( RB_CSMWorldReceiverCulled( drawSurf->surface, cascade,
+						inner * inner, outer * outer ) ) continue;
+				} else if ( RB_CSMShadowSurfaceCulledForCascade( drawSurf->surface, &backEnd.or, cascade ) ) {
+					continue;
+				}
 			}
 
 			if ( !surfaceActive ) {
@@ -2941,6 +3116,9 @@ static void RB_CSMShadowReceiverPass( drawSurf_t *drawSurfs, int numDrawSurfs )
 			tess.csmShadowPass = qfalse;
 		}
 
+		if ( r_speeds->integer == 7 && rb_movingMasks[cascadeIndex].cascade )
+			ri.Printf( PRINT_ALL, "CSM moving coverage %d: rejected %u, world %d, entities %d\n",
+				cascadeIndex, rb_movingRejected, worldSurfaces, entitySurfaces );
 		backEnd.pc.c_csmShadowReceiverWorldSurfaces += worldSurfaces;
 		backEnd.pc.c_csmShadowReceiverEntitySurfaces += entitySurfaces;
 	}
@@ -2977,7 +3155,7 @@ static void RB_SetDlightShadowCasterEntity( int entityNum, double originalTime )
 	vk_update_mvp( NULL );
 }
 
-static int RB_RenderDlightShadowCasters( const dlight_t *dl )
+static int RB_RenderDlightShadowCasters( const dlight_t *dl, int face )
 {
 	const litSurf_t *litSurf;
 	shader_t *shader;
@@ -2998,17 +3176,38 @@ static int RB_RenderDlightShadowCasters( const dlight_t *dl )
 	currentCullType = CT_TWO_SIDED;
 	chainIndex = -1;
 
-	for ( litSurf = dl->head; litSurf; litSurf = litSurf->next ) {
+	for ( litSurf = dl->head; ; ) {
 		chainIndex++;
-		if ( !( litSurf->flags & LSF_SHADOW_CASTER_ONLY ) ) {
-			continue;
+		if ( rb_pointList.active ) {
+			const pointCaster_t *item;
+			if ( chainIndex >= rb_pointList.count ) {
+				break;
+			}
+			item = &rb_pointList.casters[chainIndex];
+			if ( !(item->faces & (1u << face)) ) {
+				continue;
+			}
+			litSurf = item->surf;
+			entityNum = item->entityNum;
+			shader = item->shader;
+			casterShader = RB_DlightShadowEffectiveShader( shader );
+		} else {
+			if ( chainIndex ) {
+				litSurf = litSurf->next;
+			}
+			if ( !litSurf ) {
+				break;
+			}
+			if ( !( litSurf->flags & LSF_SHADOW_CASTER_ONLY ) ) {
+				continue;
+			}
+			R_DecomposeLitSort( litSurf->sort, &entityNum, &shader, &fogNum );
+			if ( !RB_DlightShadowEntityCasterAllowed( entityNum ) ||
+				!RB_DlightShadowCasterAllowed( shader, litSurf->surface ) ) {
+				continue;
+			}
+			casterShader = RB_DlightShadowEffectiveShader( shader );
 		}
-		R_DecomposeLitSort( litSurf->sort, &entityNum, &shader, &fogNum );
-		if ( !RB_DlightShadowEntityCasterAllowed( entityNum ) ||
-			!RB_DlightShadowCasterAllowed( shader, litSurf->surface ) ) {
-			continue;
-		}
-		casterShader = RB_DlightShadowEffectiveShader( shader );
 
 		if ( entityNum != currentEntityNum ) {
 			if ( surfaceActive ) {
@@ -3021,7 +3220,7 @@ static int RB_RenderDlightShadowCasters( const dlight_t *dl )
 			currentEntityNum = entityNum;
 		}
 
-		if ( RB_DlightShadowSurfaceCulledForOrientationMemo( litSurf->surface,
+		if ( !rb_pointList.active && RB_DlightShadowSurfaceCulledForOrientationMemo( litSurf->surface,
 			&backEnd.or, entityNum, chainIndex ) ) {
 			continue;
 		}
@@ -3441,7 +3640,12 @@ static void RB_RenderDlightShadowAtlas( void )
 
 		RB_DlightShadowCasterBoundsMemoReset();
 		cacheSignature = 0;
+		RB_BeginPointList( dl, plan, atlasHeight );
+		RB_ShadowBindingScope( qtrue );
 		cacheable = RB_DlightShadowCacheSignature( dl, plan, &cacheSignature );
+		if ( !cacheable ) {
+			rb_pointList.active = qfalse;
+		}
 		lightRendered = qfalse;
 		for ( face = 0; face < DLIGHT_SHADOW_FACES; face++ ) {
 			viewParms_t shadowParms;
@@ -3449,13 +3653,21 @@ static void RB_RenderDlightShadowAtlas( void )
 			qboolean cachedHasCasters;
 			int surfaces;
 
+			const qboolean moving = (rb_pointList.moving & (1u << face)) != 0;
+			const qboolean faceCacheable = cacheable && !moving;
+			backEnd.pc.c_pointFacesTotal++;
+			backEnd.pc.c_pointFacesMoving += moving;
 			shadowParmsBuilt = qfalse;
-			if ( correctnessMode ) {
+			if ( rb_pointList.active ) {
+				shadowParms = rb_pointList.views[face];
+				shadowParmsBuilt = qtrue;
+			} else if ( correctnessMode ) {
 				RB_BuildDlightShadowView( dl, plan, face, atlasHeight, &shadowParms );
 				shadowParmsBuilt = qtrue;
 			}
 
-			if ( cacheable && RB_DlightShadowCacheLookup( dl, plan, face, cacheSignature, atlasGeneration, &cachedHasCasters ) ) {
+			if ( faceCacheable && RB_DlightShadowCacheLookup( dl, plan, face, cacheSignature, atlasGeneration, &cachedHasCasters ) ) {
+				backEnd.pc.c_pointFacesReused++;
 				if ( correctnessMode ) {
 					RB_RecordShadowCorrectnessFace( dl, plan, face,
 						tr.shadowManager.dlightAtlasWidth, atlasHeight, atlasGeneration,
@@ -3470,8 +3682,8 @@ static void RB_RenderDlightShadowAtlas( void )
 			RB_SetDlightShadowView( &shadowParms );
 			vk_clear_depth_force( qfalse );
 
-			surfaces = RB_RenderDlightShadowCasters( dl );
-			if ( cacheable ) {
+			surfaces = RB_RenderDlightShadowCasters( dl, face );
+			if ( faceCacheable ) {
 				RB_DlightShadowCacheStore( dl, plan, face, cacheSignature, atlasGeneration,
 					surfaces > 0 ? qtrue : qfalse );
 			} else {
@@ -3490,6 +3702,7 @@ static void RB_RenderDlightShadowAtlas( void )
 			backEnd.pc.c_dlightShadowAtlasFaces++;
 			backEnd.pc.c_dlightShadowAtlasSurfaces += surfaces;
 		}
+		RB_ShadowBindingScope( qfalse );
 	}
 
 	backEnd.refdef = savedRefdef;
@@ -3518,12 +3731,18 @@ static void RB_LightingPass( void )
 {
 	dlight_t	*dl;
 	int	i;
+	uint32_t first = 0;
 
 #ifdef USE_VBO
 	//VBO_Flush();
 	//tess.allowVBO = qfalse; // for now
 #endif
 
+	if ( !backEnd.viewParms.num_dlights ) {
+		return;
+	}
+	if ( r_speeds->integer == 7 ) first = vk_geometry_bytes();
+	vk_light_timestamp( "dynamic lighting begin" );
 	tess.dlightPass = qtrue;
 
 	for ( i = 0; i < backEnd.viewParms.num_dlights; i++ )
@@ -3537,6 +3756,8 @@ static void RB_LightingPass( void )
 	}
 
 	tess.dlightPass = qfalse;
+	vk_light_timestamp( "dynamic lighting end" );
+	if ( r_speeds->integer == 7 ) vk.cmd->pass_bytes[VK_GEO_LIGHT] += vk_geometry_bytes() - first;
 
 	backEnd.viewParms.num_dlights = 0;
 }
@@ -3716,7 +3937,9 @@ static const void *RB_DrawSurfs( const void *data ) {
 #endif
 
 	backEnd.refdef = cmd->refdef;
+	RB_ResetIQMPoses();
 	backEnd.viewParms = cmd->viewParms;
+	RB_StencilProfileView();
 #ifdef USE_PMLIGHT
 	tr.shadowManager = cmd->shadowManager;
 	managerCSM = R_ShadowManagerCSMPlan( &tr.shadowManager );
@@ -3728,6 +3951,12 @@ static const void *RB_DrawSurfs( const void *data ) {
 #endif
 
 #ifdef USE_PMLIGHT
+#if defined(_WIN64)
+	if ( ( tr.csm.enabled ? r_csmFastPath->integer : RB_DlightShadowsNeeded() ) ||
+		( r_stencilIQM->integer && r_shadows->integer == 2 && glConfig.stencilBits >= 4 ) ) {
+		RB_PrepareIQMSkins( cmd->drawSurfs, cmd->numDrawSurfs );
+	}
+#endif
 	RB_RunScheduledShadowManagerPreMainPasses( cmd->drawSurfs, cmd->numDrawSurfs );
 #endif
 

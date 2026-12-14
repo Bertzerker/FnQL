@@ -51,9 +51,18 @@ struct GpuPassStats {
 	char lastText[32];
 };
 
+// One interior draw and one return to regular receivers per cascade (max 4).
+static constexpr int GLX_SUN_SEGMENTS = 2 * 4;
+
 struct GpuPassQuery {
 	GLuint startQuery;
 	GLuint endQuery;
+	GLuint pipeline[3];
+	GLuint sunSegments[GLX_SUN_SEGMENTS];
+	int sunSegmentCount;
+	qboolean sunIncomplete;
+	unsigned int pipelineFrame;
+	qboolean hasPipeline;
 	qboolean pending;
 	int pass;
 };
@@ -77,6 +86,7 @@ struct ProfilerFns {
 struct ProfilerState {
 	cvar_t *r_glxGpuTiming;
 	cvar_t *r_glxGpuPassTiming;
+	cvar_t *r_speeds;
 	ProfilerFns fns;
 	GLuint queries[4];
 	qboolean pending[4];
@@ -85,6 +95,9 @@ struct ProfilerState {
 	GpuPassScope passStack[8];
 	int passWriteIndex;
 	int passStackDepth;
+	int pipelineSlot;
+	qboolean pipelineReady;
+	qboolean pipelineReported;
 	qboolean passTimerReady;
 	qboolean initialized;
 	qboolean queryActive;
@@ -168,6 +181,7 @@ void GLX_Profiler_BeginBackendTimer( ProfilerState *state );
 void GLX_Profiler_EndBackendTimer( ProfilerState *state );
 void GLX_Profiler_BeginGpuPassTimer( ProfilerState *state, int pass );
 void GLX_Profiler_EndGpuPassTimer( ProfilerState *state, int pass );
+void GLX_Profiler_SetSunInterior( ProfilerState *state, qboolean interior );
 void GLX_Profiler_FrameComplete( ProfilerState *state );
 void GLX_Profiler_RecordPostBlit( ProfilerState *state );
 void GLX_Profiler_RecordPostBind( ProfilerState *state );

@@ -274,9 +274,21 @@ class ClientTriggerTests(unittest.TestCase):
         )
         self.assertIn(
             "if ( !backEnd.doneSurfaces || backEnd.framePostProcessed "
-            "|| ri.CL_IsMinimized() ) {",
+            "|| R_PostProcessMinimized() ) {",
             gl,
         )
+        # The explicit offscreen measurement can render while minimized.
+        # Ordinary windows still use the real minimization state.
+        guard = function_body(
+            read_text("code/renderer/tr_local.h"), "qboolean R_PostProcessMinimized( void )"
+        )
+        self.assertIn('if ( ri.CL_IsMinimized() ) {', guard)
+        self.assertIn(
+            'return ( ri.Cvar_VariableIntegerValue( "com_headless" ) == 2 && '
+            'ri.Cvar_VariableIntegerValue( "r_headlessBenchmark" ) == 2 ) ? qfalse : qtrue;',
+            " ".join(guard.split()),
+        )
+        self.assertIn("return ri.CL_IsMinimized();", guard)
 
     def test_cgame_overlays_stay_sharp(self) -> None:
         """cgame draws the scene, the HUD, and its own overlays in one

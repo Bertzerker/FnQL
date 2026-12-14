@@ -40,6 +40,8 @@ static	byte		*fileBase;
 
 static int	c_gridVerts;
 
+
+
 //===============================================================================
 
 static void R_LoadGlobalFogForWorld( void )
@@ -228,6 +230,7 @@ void R_ColorShiftLightingBytes( const byte in[4], byte out[4], qboolean hasAlpha
 
 
 #define LIGHTMAP_SIZE 128
+#include "../renderercommon/tr_baked_lighting.inc"
 #define LIGHTMAP_BORDER 2
 #define LIGHTMAP_LEN (LIGHTMAP_SIZE + LIGHTMAP_BORDER*2)
 
@@ -3733,6 +3736,13 @@ static void R_LoadEntities( const lump_t *l ) {
 			RE_RemapShader(value, s, "0");
 			continue;
 		}
+		// A distance-clipped VIS row describes a camera far plane, not
+		// occlusion. Keep the radius-only point-shadow traversal on such maps.
+		if ( !Q_stricmp( keyname, "_farplanedist" ) || !Q_stricmp( keyname, "fogclip" ) ||
+			!Q_stricmp( keyname, "distancecull" ) ) {
+			w->distanceLimitedVis = qtrue;
+			continue;
+		}
 		// check for a different grid size
 		if (!Q_stricmp(keyname, "gridsize")) {
 			//sscanf(value, "%f %f %f", &w->lightGridSize[0], &w->lightGridSize[1], &w->lightGridSize[2] );
@@ -3875,11 +3885,13 @@ void RE_LoadWorldMap( const char *name ) {
 	}
 
 	// load into heap
+	R_BeginBakedLighting( s_worldData.baseName, buffer.b, size, &header->lumps[LUMP_LIGHTMAPS] );
 	R_LoadLightmaps( &header->lumps[LUMP_LIGHTMAPS] );
 	R_LoadShaders( &header->lumps[LUMP_SHADERS] );
 	R_LoadPlanes( &header->lumps[LUMP_PLANES] );
 	R_LoadFogs( &header->lumps[LUMP_FOGS], &header->lumps[LUMP_BRUSHES], &header->lumps[LUMP_BRUSHSIDES] );
 	R_LoadSurfaces( &header->lumps[LUMP_SURFACES], &header->lumps[LUMP_DRAWVERTS], &header->lumps[LUMP_DRAWINDEXES] );
+	R_EndBakedLighting();
 	R_LoadMarksurfaces( &header->lumps[LUMP_LEAFSURFACES] );
 	R_LoadNodesAndLeafs( &header->lumps[LUMP_NODES], &header->lumps[LUMP_LEAFS] );
 	R_LoadSubmodels( &header->lumps[LUMP_MODELS] );

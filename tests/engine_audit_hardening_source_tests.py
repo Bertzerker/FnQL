@@ -155,6 +155,41 @@ class MapAndModelBoundsTests(unittest.TestCase):
             temp.index("size = PAD(size, sizeof(intptr_t)) + sizeof( hunkHeader_t );"),
         )
 
+    def test_memory_budgets_fit_the_signed_byte_allocator(self) -> None:
+        source = read("code/qcommon/common.c")
+        self.assertRegex(source, r"#define MAX_COMMEMMEGS\s+2047\b")
+        for cvar, allocation in (
+            ("com_hunkMegs", "s_hunkTotal = cv->integer * 1024 * 1024;"),
+            ("com_zoneMegs", "mainZoneSize = cv->integer * 1024 * 1024;"),
+        ):
+            init = body(source, f'cv = Cvar_Get( "{cvar}"', allocation)
+            self.assertIn("XSTRING( MAX_COMMEMMEGS ), CV_INTEGER", init)
+        self.assertIn("size > s_hunkTotal - hunk_low.temp - hunk_high.temp", source)
+        self.assertIn("size > s_hunkTotal - hunk_temp->temp - hunk_permanent->permanent", source)
+        new_block = body(source, "static freeblock_t *NewBlock(", "zone->size += alloc_size;")
+        self.assertIn("(uint64_t)zone->size + rounded + sizeof( *sep ) > INT_MAX", new_block)
+
+    def test_touch_memory_high_bank_runs_to_end_of_hunk(self) -> None:
+        source = read("code/qcommon/common.c")
+        touch = body(source, "unsigned int Com_TouchMemory( void ) {", "zone = mainzone;")
+        high = touch[touch.index("i = ( s_hunkTotal - hunk_high.permanent ) >> 2;"):]
+        self.assertIn("j = s_hunkTotal >> 2;", high)
+        self.assertIn("i < j", high)
+        self.assertIn("s_hunkData)[i]", high)
+
+    def test_image_totals_and_iqm_sizes_in_every_renderer(self) -> None:
+        for renderer in RENDERERS:
+            with self.subTest(renderer=renderer):
+                images = read(f"code/{renderer}/tr_image.c")
+                self.assertIn("unsigned long long estTotalSize = 0;", images)
+                self.assertIn("estTotalSize += estSize;", images)
+                self.assertIn("approx %llu kbytes", images)
+                iqm = read(f"code/{renderer}/tr_model_iqm.c")
+                load = body(iqm, "size = sizeof(iqmData_t);", "mod->modelData = iqmData;")
+                self.assertIn("(uint64_t)header->num_poses * header->num_frames", load)
+                self.assertLess(load.index("size > INT_MAX"), load.index("ri.Hunk_Alloc( (int)size, h_low )"))
+                self.assertIn("mod->dataSize = (int)size;", load)
+
     def test_draw_surface_ranges_are_checked_in_every_renderer(self) -> None:
         for renderer in RENDERERS:
             with self.subTest(renderer=renderer):

@@ -29,7 +29,6 @@ layout(set = 0, binding = 0) uniform UBO {
 layout(set = 1, binding = 0) uniform sampler2D csm_shadow_texture;
 
 layout(location = 0) in vec3 world_pos;
-layout(location = 1) in float view_dist;
 
 layout(location = 0) out vec4 out_color;
 
@@ -39,22 +38,21 @@ float sample_shadow(vec2 atlas_uv, float receiver_depth, vec2 texel, vec2 filter
 	float sample2 = texture(csm_shadow_texture, atlas_uv + texel * vec2(-filter_a.x,  filter_b.y)).r;
 	float sample3 = texture(csm_shadow_texture, atlas_uv + texel * vec2( filter_b.y,  filter_a.x)).r;
 
-	float forward =
-		(1.0 - step(receiver_depth, sample0)) +
-		(1.0 - step(receiver_depth, sample1)) +
-		(1.0 - step(receiver_depth, sample2)) +
-		(1.0 - step(receiver_depth, sample3));
-	float reversed =
-		step(receiver_depth, sample0) +
-		step(receiver_depth, sample1) +
-		step(receiver_depth, sample2) +
-		step(receiver_depth, sample3);
-
-	return 0.25 * mix(forward, reversed, csmShadowColor.w);
+	// Weight taps individually so the sky value cannot dilute a near tap.
+	vec4 depths = vec4(sample0, sample1, sample2, sample3);
+	vec4 compare = step(receiver_depth, depths);
+	vec4 occluded = mix(vec4(1.0) - compare, compare, csmShadowColor.w);
+	vec4 gap = (vec4(receiver_depth) - depths) * (1.0 - 2.0 * csmShadowColor.w);
+	vec4 contact = clamp(vec4(3.0) - gap * csmView.w, 0.0, 1.0);
+	return 0.25 * dot(occluded, contact);
 }
 
 void main() {
-	if (view_dist < csmSplitAtlas.x || view_dist > csmSplitAtlas.y) {
+	// Evaluate per fragment so large floor triangles use the same split as small ones.
+	float radius = distance(world_pos, csmView.xyz);
+	float inner = csmSplitAtlas.x;
+	float outer = csmSplitAtlas.y;
+	if (radius < 0.9 * inner || radius >= outer) {
 		discard;
 	}
 
@@ -81,5 +79,11 @@ void main() {
 	vec2 filter_b = vec2(texFactors.w);
 	float occlusion = sample_shadow(atlas_uv, receiver_depth, texel, filter_a, filter_b);
 
-	out_color = vec4(vec3(1.0) - occlusion * csmShadowColor.rgb, 1.0);
+	// Adjacent passes multiply. Complementary exponents avoid a dark band.
+	float fade_in = inner > 0.0 ? smoothstep(0.9 * inner, inner, radius) : 1.0;
+	float fade_out = 1.0 - smoothstep(0.9 * outer, outer, radius);
+	float weight = min(fade_in, fade_out);
+	if (weight <= 0.0) discard;
+	vec3 tint = max(vec3(0.0), vec3(1.0) - occlusion * csmShadowColor.rgb);
+	out_color = vec4(pow(tint, vec3(weight)), 1.0);
 }

@@ -33,6 +33,7 @@ extern "C" {
 #endif
 #ifndef DEDICATED
 #include "../client/client.h"
+#include "win_qos.hpp"
 #endif
 #include "win_raii.h"
 #include <sys/types.h>
@@ -70,6 +71,16 @@ static void Sys_WriteHeadlessOutput( DWORD stream, const char *text ) {
 // Prefer the high-performance GPU on hybrid Windows systems.
 __declspec(dllexport) DWORD NvOptimusEnablement = 0x00000001;		// NVIDIA
 __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;	// AMD
+
+void Sys_PhysicalMemoryMiB( unsigned *total, unsigned *available ) {
+	MEMORYSTATUSEX stat = {};
+	stat.dwLength = sizeof( stat );
+	*total = *available = 0;
+	if ( GlobalMemoryStatusEx( &stat ) ) {
+		*total = (unsigned)( stat.ullTotalPhys >> 20 );
+		*available = (unsigned)( stat.ullAvailPhys >> 20 );
+	}
+}
 
 /*
 ==================
@@ -706,6 +717,42 @@ static void SetTimerResolution( void )
 }
 
 
+#ifndef DEDICATED
+static cvar_t *com_highQoS;
+
+static void Sys_UpdateClientQoS( void ) {
+	using Policy = fnql::win::ClientPowerPolicy;
+	// Focus is deliberately independent of visibility. Keep the existing
+	// com_maxfpsUnfocused cap and normal priority class untouched.
+	const bool enable = com_highQoS->integer && !com_dedicated->integer &&
+		!Com_IsWindowless() && cls.rendererStarted && !gw_minimized;
+	static HMODULE kernel = GetModuleHandleW( L"kernel32.dll" );
+	static Policy policy(
+		reinterpret_cast<Policy::Access>( GetProcAddress( kernel, "GetProcessInformation" ) ),
+		reinterpret_cast<Policy::Access>( GetProcAddress( kernel, "SetProcessInformation" ) ) );
+	if ( !policy.NeedsUpdate( enable ) ) {
+		return;
+	}
+	switch ( policy.Update( enable, GetTickCount() ) ) {
+	case Policy::Result::Enabled:
+		Com_DPrintf( "com_highQoS: HighQoS requested\n" );
+		break;
+	case Policy::Result::Restored:
+		Com_DPrintf( "com_highQoS: previous execution policy restored\n" );
+		break;
+	case Policy::Result::Unavailable:
+		Com_Printf( S_COLOR_YELLOW "com_highQoS: Windows power policy API unavailable\n" );
+		break;
+	case Policy::Result::Failed:
+		Com_Printf( S_COLOR_YELLOW "com_highQoS: could not %s power policy (Windows error %lu)\n",
+			enable ? "set" : "restore", (unsigned long)GetLastError() );
+		break;
+	case Policy::Result::Unchanged:
+		break;
+	}
+}
+#endif
+
 /*
 ================
 Sys_Init
@@ -715,6 +762,11 @@ are initialized
 ================
 */
 void Sys_Init( void ) {
+#ifndef DEDICATED
+	com_highQoS = Cvar_Get( "com_highQoS", "0", CVAR_ARCHIVE_ND | CVAR_PROTECTED );
+	Cvar_CheckRange( com_highQoS, "0", "1", CV_INTEGER );
+	Cvar_SetDescription( com_highQoS, "Request Windows HighQoS while the game window is visible, even without focus. Restore the previous CPU policy when minimized or disabled. Does not override FPS limits." );
+#endif
 
 	// make sure the timer is high precision, otherwise
 	// NT gets 18ms resolution
@@ -952,6 +1004,7 @@ int WINAPI WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 		// run the game
 		Com_Frame( qfalse );
 #else
+		Sys_UpdateClientQoS();
 		// make sure mouse and joystick are only called once a frame
 		if ( !com_dedicated->integer ) {
 			IN_Frame();

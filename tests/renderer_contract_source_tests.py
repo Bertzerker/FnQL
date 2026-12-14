@@ -11,6 +11,175 @@ RENDERERS = ("glx", "vk", "rtx")
 
 
 class RendererContractSourceTests(unittest.TestCase):
+    def test_glx_iqm_passes_and_client_array_fallback(self) -> None:
+        renderer = ROOT / "code/renderer"
+        backend = (renderer / "tr_backend.c").read_text(encoding="utf-8")
+        view = backend.split("static const void *RB_DrawSurfs(", 1)[1].split("\n}", 1)[0]
+        self.assertLess(view.index("RB_ResetIQMPoses()"), view.index("RB_PrepareIQMSkins("))
+        self.assertLess(view.index("RB_PrepareIQMSkins("), view.index("RB_RunScheduledShadowManagerPreMainPasses("))
+        shade = (renderer / "tr_shade.c").read_text(encoding="utf-8")
+        self.assertIn("tess.numVertexes == tess.iqmVertexes", shade)
+        self.assertIn("!tess.shader->numDeforms", shade)
+        self.assertIn("tess.iqmVertexes = 0;", shade)
+        wrapper = shade.split("qboolean GLX_DrawIQM(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("GLX_IQMBatch() && !GLX_CompatStreamDrawEnabled()", wrapper)
+        self.assertIn("GLX_DrawBufferedArrays( arrays, count, indexes, materialFlags, lightMask, "
+                      "tess.svars.texcoordPtr[0], qfalse )", wrapper)
+        self.assertIn("if ( !drawn && rb_deferredCasters ) RB_ExpandDeferredCasters();", wrapper)
+        self.assertIn("return drawn;", wrapper)
+        draw = shade.split("static qboolean GLX_DrawBufferedArrays(", 1)[1].split("\n}", 1)[0]
+        # Both the shadow-binding miss and the ordinary path must be able to
+        # fail before either buffer binding is changed.
+        before_bind = draw[:min(draw.index("GLX_CompatBindStreamArrayBuffer("),
+                                draw.index("GLX_CompatBindStreamElementArrayBuffer("))]
+        self.assertEqual(len(re.findall(r"if \( !GLX_CompatIQMRanges\( &draw \) \) \{\s+return qfalse;",
+                                        before_bind)), 2)
+        restore = draw.split("GLX_CompatRestoreStreamElementArrayBuffer( oldElements );", 1)[1]
+        for op in ("GLX_CompatRestoreStreamArrayBuffer( 0 )", "qglVertexPointer(", "qglColorPointer(",
+                   "qglNormalPointer(", "qglTexCoordPointer(", "GLX_CompatRestoreStreamArrayBuffer( oldArray )"):
+            self.assertIn(op, restore)
+        arb = (renderer / "tr_arb.c").read_text(encoding="utf-8")
+        self.assertIn("GLX_DrawIQM( CLS_TEXCOORD_ARRAY | CLS_NORMAL_ARRAY, numIndexes, indexes", arb)
+        self.assertIn("GLX_DrawIQM( CLS_NORMAL_ARRAY, tess.numIndexes", arb)
+        self.assertIn("GLX_DrawIQM( CLS_NONE, tess.numIndexes", arb)
+        iqm = (renderer / "tr_model_iqm.c").read_text(encoding="utf-8")
+        self.assertIn("tess.dlightPass && rb_skinUsed && RB_IQMOutsideLight(", iqm)
+        self.assertIn("tess.iqmVertexes += surf->num_vertexes;", iqm)
+
+    def test_vertex_cache_static_binding_keys_cover_the_whole_iqm_batch(self) -> None:
+        renderer = ROOT / "code/renderervk"
+        source = (renderer / "vk.c").read_text(encoding="utf-8")
+        key = source.split("static vk_iqm_batch_t *vk_iqm_batch(", 1)[1].split("\n}", 1)[0]
+        for token in ("!vertex_cache.mapped", "tess.iqmSections <= 0",
+                      "tess.iqmSections > ARRAY_LEN( tess.iqmOrder )",
+                      "tess.iqmIndexes != tess.numIndexes", "batch->count != tess.iqmSections",
+                      "memcmp( batch->order, tess.iqmOrder", "batch->indices = batch->uv = ~0U;"):
+            self.assertIn(token, key)
+        reset = source.split("static void vk_reset_iqm_cache(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("Com_Memset( iqm_stream.batches", reset)
+        self.assertIn("tess.iqmIndexes = tess.iqmSections = 0;",
+                      (renderer / "tr_shade.c").read_text(encoding="utf-8"))
+        self.assertIn("tess.iqmOrder[tess.iqmSections] = surf;",
+                      (renderer / "tr_model_iqm.c").read_text(encoding="utf-8"))
+
+    def test_vertex_cache_has_bounded_allocations_and_streaming_fallback(self) -> None:
+        source = (ROOT / "code/renderervk/vk.c").read_text(encoding="utf-8")
+        create = source.split("static void vk_create_vertex_cache(", 1)[1].split("\n}", 1)[0]
+        for token in ("!r_vkVertexCache->integer", "!vk.tess[0].geometry_source",
+                      "tr_vertex_budget_mib( largest >> 20, NUM_COMMAND_BUFFERS, r_vkVertexCacheMegs->integer )",
+                      "if ( vk_try_vertex_cache( slotMiB ) ) return;",
+                      "slotMiB > 24 && vk_try_vertex_cache( 24 )"):
+            self.assertIn(token, create)
+        attempt = source.split("static qboolean vk_try_vertex_cache(", 1)[1].split("\n}", 1)[0]
+        for token in ("vertex_cache.slotBytes = slotMiB << 20;", "HOST_VISIBLE_BIT", "HOST_CACHED_BIT",
+                      "HOST_COHERENT_BIT", "DEVICE_LOCAL_BIT", "qvkMapMemory("):
+            self.assertIn(token, attempt)
+        self.assertRegex(attempt, r"vk_release_vertex_cache\(\);\s+return qfalse;")
+        allocate = source.split("static qboolean vk_vertex_cache_buffer(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("desc.size = vertex_cache.slotBytes * NUM_COMMAND_BUFFERS;", allocate)
+        self.assertLess(allocate.index("requirements.size <= heaps.memoryHeaps[heaps.memoryTypes[type].heapIndex].size / 64"),
+                        allocate.index("vk_try_allocate_memory("))
+        bind = source.split("static void vk_bind_attr(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("base = slot * vertex_cache.slotBytes;", bind)
+        self.assertLess(bind.index("vk_cache_iqm_stream("), bind.index("tr_vertex_cache_store_sized( "
+                        "&vertex_cache.slot[slot], vertex_cache.mapped + base, src, size, vertex_cache.slotBytes )"))
+        self.assertLess(bind.index("vertex_cache.device"), bind.index("= vk.cmd->vertex_buffer;"))
+
+    def test_vertex_cache_slot_lifetime_and_visibility(self) -> None:
+        source = (ROOT / "code/renderervk/vk.c").read_text(encoding="utf-8")
+        begin = source.split("void vk_begin_frame(", 1)[1].split("\n}", 1)[0]
+        self.assertLess(begin.index("qvkWaitForFences("), begin.index("vk_reset_frame_resource_arena("))
+        upload = source.split("static void vk_upload_vertex_cache(", 1)[1].split("\n}", 1)[0]
+        for token in ("cmd - vk.tess", "base = slot * vertex_cache.slotBytes;", "base + cache->uploaded",
+                      "base + vertex_cache.slotBytes - cache->transient", "added + cache->transient",
+                      "record_buffer_memory_barrier( cmd->geometry_commands, vertex_cache.device, vertex_cache.slotBytes, base,",
+                      "VK_ACCESS_TRANSFER_WRITE_BIT", "VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT"):
+            self.assertIn(token, upload)
+        self.assertLess(upload.index("qvkCmdCopyBuffer("), upload.index("record_buffer_memory_barrier("))
+        self.assertNotIn("qvkWait", upload)
+        end = source.split("void vk_end_frame(", 1)[1].split("\n}", 1)[0]
+        self.assertLess(end.index("qvkQueueSubmit("), end.index("cache->uploaded = cache->used;"))
+        release = source.split("void vk_release_resources(", 1)[1].split("\n}", 1)[0]
+        self.assertLess(release.index("vk_wait_idle()"), release.index("Com_Memset( vertex_cache.slot"))
+
+    def test_vulkan_iqm_streams_only_reuse_identical_static_data(self) -> None:
+        renderer = ROOT / "code/renderervk"
+        source = (renderer / "vk.c").read_text(encoding="utf-8")
+        for file, operation in (("tr_shade.c", "tess.iqmVertexes = 0;"),
+                                ("tr_model_iqm.c", "tess.iqmVertexes += surf->num_vertexes;")):
+            self.assertIn(operation, (renderer / file).read_text(encoding="utf-8"))
+        for guard in ("!r_vkIQMCache->integer", "tess.numVertexes == tess.iqmVertexes",
+                      "!tess.shader->numDeforms", "src == tess.texCoords[0]",
+                      "indexes == tess.indexes && numIndexes == tess.numIndexes"):
+            self.assertIn(guard, source)
+        store = source.split("static uint32_t vk_cache_iqm_stream(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("entry->size == size && !memcmp(", store)
+        self.assertIn("bytes > IQM_STREAM_BYTES - iqm_stream.used", store)
+        self.assertIn("return ~0U;", store)
+        self.assertEqual(source.count("vk.cmd->attr_buffer + bind_base"), 2)
+
+    def test_vulkan_iqm_upload_is_append_only_and_committed_on_submit(self) -> None:
+        source = (ROOT / "code/renderervk/vk.c").read_text(encoding="utf-8")
+        upload = source.split("static void vk_upload_iqm_cache(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("at = iqm_stream.uploaded;", upload)
+        self.assertIn("MIN( iqm_stream.used - at, 65536u )", upload)
+        self.assertLess(upload.index("qvkCmdUpdateBuffer("), upload.index("record_buffer_memory_barrier("))
+        for flag in ("TRANSFER_WRITE", "VERTEX_ATTRIBUTE_READ", "INDEX_READ"):
+            self.assertIn(f"VK_ACCESS_{flag}_BIT", upload)
+        self.assertNotIn("iqm_stream.uploaded =", upload)
+        self.assertNotIn("qvkWait", upload)
+        end = source.split("void vk_end_frame( void )", 1)[1].split("\n}", 1)[0]
+        self.assertLess(end.index("qvkQueueSubmit("), end.index("iqm_stream.uploaded = iqm_stream.used;"))
+        release = source.split("void vk_release_resources(", 1)[1].split("\n}", 1)[0]
+        self.assertLess(release.index("vk_wait_idle()"), release.index("vk_reset_iqm_cache()"))
+
+    def test_vulkan_geometry_copy_shares_frame_fence(self) -> None:
+        source = (ROOT / "code/renderervk/vk.c").read_text(encoding="utf-8")
+        upload = source.split("static void vk_finish_geometry_upload(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("PAD( cmd->vertex_buffer_offset, 4 )", upload)
+        self.assertLess(upload.index("qvkCmdCopyBuffer("), upload.index("record_buffer_memory_barrier("))
+        for flag in ("TRANSFER_WRITE", "VERTEX_ATTRIBUTE_READ", "INDEX_READ", "UNIFORM_READ"):
+            self.assertIn(f"VK_ACCESS_{flag}_BIT", upload)
+        end = source.split("void vk_end_frame( void )", 1)[1].split("\n}", 1)[0]
+        order = [end.index(x) for x in (
+            "if ( vk.geometry_buffer_size_new )", "if ( vk.cmd->geometry_source )",
+            "vk_finish_geometry_upload( vk.cmd )", "= vk.cmd->geometry_commands;",
+            "= vk.cmd->command_buffer;", "qvkQueueSubmit(", "vk.cmd->waitForFence = qtrue",
+        )]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(end.count("qvkQueueSubmit("), 1)
+        self.assertNotIn("WaitIdle", upload + end)
+        self.assertNotIn("WaitForFences", upload + end)
+        begin = source.split("void vk_begin_frame( void )", 1)[1].split("\n}", 1)[0]
+        self.assertLess(begin.index("qvkWaitForFences("), begin.index("vk_report_frame_timestamps("))
+        self.assertLess(begin.index("vk_report_frame_timestamps("), begin.index("vk_reset_command_pool_for_reuse("))
+
+    def test_vulkan_optional_upload_and_index_fallbacks(self) -> None:
+        source = (ROOT / "code/renderervk/vk.c").read_text(encoding="utf-8")
+        stage = source.split("static void vk_try_stage_geometry(", 1)[1].split("\n}", 1)[0]
+        for guard in ("!r_vkGeometryUpload->integer", "VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU",
+                      "VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT", "vk_try_allocate_memory("):
+            self.assertIn(guard, stage)
+        self.assertLess(stage.index("qvkBindBufferMemory("), stage.index(".geometry_source ="))
+        fallback = stage.split("fallback:", 1)[1]
+        self.assertIn("qvkDestroyBuffer(", fallback)
+        self.assertIn("vk_free_memory_allocation( &vk.geometry_device_allocation )", fallback)
+        self.assertNotIn("vk.geometry_buffer_allocation", fallback)
+        compact = source.split("void vk_bind_index_ext(", 1)[1].split("\n}", 1)[0]
+        self.assertLess(compact.index("high >> 16"), compact.index("VK_INDEX_TYPE_UINT16"))
+        self.assertIn("curr_index_buffer = VK_NULL_HANDLE", compact)
+        self.assertLess(compact.index("VK_INDEX_TYPE_UINT16"), compact.index("vk_tess_index("))
+
+    def test_vulkan_light_rejection_is_receiver_only(self) -> None:
+        iqm = (ROOT / "code/renderervk/tr_model_iqm.c").read_text(encoding="utf-8").replace(
+            '#include "../renderercommon/tr_iqm_skin.h"',
+            (ROOT / "code" / "renderercommon/tr_iqm_skin.h").read_text(encoding="utf-8"))
+        bounds = iqm.split("static qboolean RB_IQMOutsideLight(", 1)[1].split("\n}", 1)[0]
+        for guard in ("r_nocull", "numDeforms", "entityMergable", "forceMergeEntities",
+                      "!RB_IQMSkinBounds", "light->linear", "light->transformed2"):
+            self.assertIn(guard, bounds)
+        self.assertIn("tess.dlightPass && rb_skinUsed && RB_IQMOutsideLight(", iqm)
+
     def test_vertex_light_collapse_precedes_white_lightmap_simplification(self) -> None:
         shader_paths = (
             "code/renderer/tr_shader.c",

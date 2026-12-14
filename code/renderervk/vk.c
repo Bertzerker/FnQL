@@ -1,5 +1,8 @@
 #include "tr_local.h"
 #include "vk.h"
+#define TR_VERTEX_CACHE_AUDIT
+#define TR_VERTEX_CACHE_ENTRIES 32768u
+#include "../renderercommon/tr_vertex_cache.h"
 #include <limits.h>
 #include "../renderercommon/tr_menu_blur.h"
 #include "../renderercommon/tr_motion_blur.h"
@@ -14,6 +17,15 @@
 
 static int vkSamples = VK_SAMPLE_COUNT_1_BIT;
 static int vkMaxSamples = VK_SAMPLE_COUNT_1_BIT;
+
+static struct {
+	VkBuffer source, device;
+	vk_memory_allocation_t source_memory, device_memory;
+	byte *mapped;
+	uint32_t slotBytes;
+	tr_vertex_cache_t slot[NUM_COMMAND_BUFFERS];
+	tr_vertex_audit_t audit[NUM_COMMAND_BUFFERS];
+} vertex_cache;
 
 static int vk_select_sample_count( int requestedSamples, VkSampleCountFlags supportedSamples )
 {
@@ -106,6 +118,7 @@ static PFN_vkCmdBindVertexBuffers						qvkCmdBindVertexBuffers;
 static PFN_vkCmdBlitImage								qvkCmdBlitImage;
 static PFN_vkCmdClearAttachments						qvkCmdClearAttachments;
 static PFN_vkCmdCopyBuffer								qvkCmdCopyBuffer;
+static PFN_vkCmdUpdateBuffer								qvkCmdUpdateBuffer;
 static PFN_vkCmdCopyBufferToImage						qvkCmdCopyBufferToImage;
 static PFN_vkCmdCopyImage								qvkCmdCopyImage;
 static PFN_vkCmdCopyImageToBuffer						qvkCmdCopyImageToBuffer;
@@ -652,7 +665,7 @@ static void record_image_layout_transition( VkCommandBuffer command_buffer, VkIm
 	if ( glConfig.stencilBits > 0 && ( image_aspect_flags & VK_IMAGE_ASPECT_DEPTH_BIT ) &&
 		( image == vk.depth_image || image == vk.depth_fade_image ||
 		  image == vk.dlight_shadow_image || image == vk.spot_shadow_image ||
-		  image == vk.csm_shadow_image ) ) {
+		  image == vk.csm_shadow_image || image == vk.csm_world_image ) ) {
 		image_aspect_flags |= VK_IMAGE_ASPECT_STENCIL_BIT;
 	}
 
@@ -906,6 +919,7 @@ static void vk_destroy_command_contexts( void )
 			qvkDestroyCommandPool( vk.device, vk.tess[i].command_pool, NULL );
 			vk.tess[i].command_pool = VK_NULL_HANDLE;
 			vk.tess[i].command_buffer = VK_NULL_HANDLE;
+			vk.tess[i].geometry_commands = VK_NULL_HANDLE;
 		}
 	}
 }
@@ -976,10 +990,11 @@ static void vk_track_memory_free( const vk_memory_allocation_t *allocation )
 }
 
 
-static void vk_allocate_memory( vk_memory_allocation_t *allocation, VkDeviceSize size, uint32_t memory_type_index,
+static VkResult vk_try_allocate_memory( vk_memory_allocation_t *allocation, VkDeviceSize size, uint32_t memory_type_index,
 	vk_memory_category_t category, const char *name, const void *pNext )
 {
 	VkMemoryAllocateInfo alloc_info;
+	VkResult result;
 
 	Com_Memset( allocation, 0, sizeof( *allocation ) );
 
@@ -988,7 +1003,11 @@ static void vk_allocate_memory( vk_memory_allocation_t *allocation, VkDeviceSize
 	alloc_info.allocationSize = size;
 	alloc_info.memoryTypeIndex = memory_type_index;
 
-	VK_CHECK( qvkAllocateMemory( vk.device, &alloc_info, NULL, &allocation->memory ) );
+	result = qvkAllocateMemory( vk.device, &alloc_info, NULL, &allocation->memory );
+	if ( result != VK_SUCCESS ) {
+		allocation->memory = VK_NULL_HANDLE;
+		return result;
+	}
 
 	allocation->size = size;
 	allocation->memory_type_index = memory_type_index;
@@ -1000,6 +1019,13 @@ static void vk_allocate_memory( vk_memory_allocation_t *allocation, VkDeviceSize
 	if ( name != NULL ) {
 		SET_OBJECT_NAME( allocation->memory, name, VK_DEBUG_REPORT_OBJECT_TYPE_DEVICE_MEMORY_EXT );
 	}
+	return VK_SUCCESS;
+}
+
+static void vk_allocate_memory( vk_memory_allocation_t *allocation, VkDeviceSize size, uint32_t memory_type_index,
+	vk_memory_category_t category, const char *name, const void *pNext )
+{
+	VK_CHECK( vk_try_allocate_memory( allocation, size, memory_type_index, category, name, pNext ) );
 }
 
 
@@ -1255,7 +1281,7 @@ static void vk_insert_debug_label( VkCommandBuffer command_buffer, const char *n
 }
 
 
-static void vk_reset_frame_timestamps( vk_tess_t *cmd )
+static void vk_reset_frame_timestamps( vk_tess_t *cmd, VkCommandBuffer first )
 {
 	if ( !vk.timestamps || cmd->timestamp_query_pool == VK_NULL_HANDLE ) {
 		return;
@@ -1263,11 +1289,11 @@ static void vk_reset_frame_timestamps( vk_tess_t *cmd )
 
 	cmd->timestamp_query_count = 0;
 	cmd->timestamp_query_valid = qfalse;
-	qvkCmdResetQueryPool( cmd->command_buffer, cmd->timestamp_query_pool, 0, VK_MAX_FRAME_TIMESTAMPS );
+	qvkCmdResetQueryPool( first, cmd->timestamp_query_pool, 0, VK_MAX_FRAME_TIMESTAMPS );
 }
 
 
-static void vk_write_timestamp( const char *name, VkPipelineStageFlagBits stage )
+static void vk_write_timestamp_to( VkCommandBuffer buffer, const char *name, VkPipelineStageFlagBits stage )
 {
 	uint32_t query_index;
 
@@ -1280,8 +1306,37 @@ static void vk_write_timestamp( const char *name, VkPipelineStageFlagBits stage 
 
 	query_index = vk.cmd->timestamp_query_count++;
 	Q_strncpyz( vk.cmd->timestamp_query_names[ query_index ], name ? name : "timestamp", sizeof( vk.cmd->timestamp_query_names[ query_index ] ) );
-	qvkCmdWriteTimestamp( vk.cmd->command_buffer, stage, vk.cmd->timestamp_query_pool, query_index );
+	qvkCmdWriteTimestamp( buffer, stage, vk.cmd->timestamp_query_pool, query_index );
 	vk.cmd->timestamp_query_valid = qtrue;
+}
+
+static void vk_write_timestamp( const char *name, VkPipelineStageFlagBits stage )
+{
+	vk_write_timestamp_to( vk.cmd->command_buffer, name, stage );
+}
+
+void vk_light_timestamp( const char *name )
+{
+	if ( vk.cmd->timestamp_query_valid ) {
+		vk_write_timestamp( name, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT );
+	}
+}
+
+// Match the existing staged geometry counter. The separate IQM index and
+// UV stream is accounted for by vk_upload_iqm_cache, outside this total.
+uint32_t vk_geometry_bytes( void )
+{
+	uint32_t bytes = vk.cmd->vertex_buffer_offset;
+	if ( vertex_cache.mapped ) {
+		const tr_vertex_cache_t *cache = &vertex_cache.slot[vk.cmd - vk.tess];
+		bytes += cache->transient + cache->used - cache->uploaded;
+	}
+	return bytes;
+}
+
+static int64_t vk_profile_time( void )
+{
+	return r_speeds && r_speeds->integer == 7 && ri.Microseconds ? ri.Microseconds() : 0;
 }
 
 
@@ -1303,19 +1358,43 @@ static void vk_report_frame_timestamps( vk_tess_t *cmd )
 
 	res = qvkGetQueryPoolResults( vk.device, cmd->timestamp_query_pool, 0, cmd->timestamp_query_count,
 		sizeof( timestamps[0] ) * cmd->timestamp_query_count, timestamps, sizeof( timestamps[0] ),
-		VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT );
+		VK_QUERY_RESULT_64_BIT );
 	if ( res != VK_SUCCESS ) {
 		ri.Printf( PRINT_WARNING, "Vulkan: timestamp query read failed with %s\n", vk_result_string( res ) );
 		cmd->timestamp_query_valid = qfalse;
 		return;
 	}
 
+	ri.Printf( PRINT_ALL, "Vulkan timing slot %u\n", (unsigned)( cmd - vk.tess ) );
 	if ( vk.timestampValidBits < 64 ) {
 		mask = ( 1ULL << vk.timestampValidBits ) - 1ULL;
 	} else {
 		mask = ~0ULL;
 	}
 
+	ri.Printf( PRINT_ALL, "Vulkan CPU sync (ms): fence %.3f acquire %.3f submit %.3f present %.3f, geometry %.2f MiB (%s)\n",
+		cmd->fence_usec / 1000.0, cmd->acquire_usec / 1000.0, cmd->submit_usec / 1000.0,
+		cmd->present_usec / 1000.0, ( cmd->vertex_buffer_offset + cmd->vertex_new_bytes ) / 1048576.0,
+		cmd->geometry_source ? "staged" : "direct" );
+	if ( vertex_cache.mapped ) {
+		const tr_vertex_cache_t *cache = &vertex_cache.slot[cmd - vk.tess];
+		const uint32_t reuploaded = tr_vertex_audit_reupload( &vertex_cache.audit[cmd - vk.tess], cache,
+			vertex_cache.mapped + (cmd - vk.tess) * vertex_cache.slotBytes, vertex_cache.slotBytes );
+		ri.Printf( PRINT_ALL, "Vulkan vertices (KiB): resident %.2f repeated %.2f new %.2f used %.2f\n",
+			cache->reused / 1024.0, cache->repeated / 1024.0, cmd->vertex_new_bytes / 1024.0, cache->used / 1024.0 );
+		ri.Printf( PRINT_ALL, "Vulkan vertex cache: blocked %u (%.2f KiB), fallback %u\n",
+			cache->blocked, cache->blockedBytes / 1024.0, cache->fallback );
+		ri.Printf( PRINT_ALL, "Vulkan vertex cache: identical transient uploads %.2f KiB\n", reuploaded / 1024.0 );
+	}
+	ri.Printf( PRINT_ALL, "Vulkan geometry (KiB): CSM %.2f point %.2f spot %.2f receiver %.2f lighting %.2f\n",
+		cmd->pass_bytes[VK_GEO_CSM] / 1024.0, cmd->pass_bytes[VK_GEO_POINT] / 1024.0,
+		cmd->pass_bytes[VK_GEO_SPOT] / 1024.0, cmd->pass_bytes[VK_GEO_RECEIVER] / 1024.0,
+		cmd->pass_bytes[VK_GEO_LIGHT] / 1024.0 );
+	ri.Printf( PRINT_ALL, "Vulkan IQM (KiB): indices %.2f UV %.2f new %.2f\n",
+		cmd->iqm_index_bytes / 1024.0, cmd->iqm_uv_bytes / 1024.0, cmd->iqm_new_bytes / 1024.0 );
+	// Input bytes before the vertex cache. pass_bytes above measures actual uploads.
+	ri.Printf( PRINT_ALL, "Vulkan compact casters: batches %u IQM %u saved %.2f KiB\n",
+		cmd->compact_caster_batches, cmd->compact_caster_iqm, cmd->compact_caster_saved / 1024.0 );
 	ri.Printf( PRINT_ALL, "Vulkan GPU timings:\n" );
 	for ( i = 1; i < cmd->timestamp_query_count; i++ ) {
 		uint64_t delta = ( timestamps[i] - timestamps[i - 1] ) & mask;
@@ -1850,8 +1929,10 @@ static void vk_create_render_passes( void )
 		attachments[2].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 #endif
 		if ( r_bloom->integer || ( r_motionBlur && r_motionBlur->integer ) ||
-			liquidCaptureActive ) {
-			attachments[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE; // keep it for post-bloom pass
+			liquidCaptureActive || ( r_ssao && r_ssao->integer && depthResolveActive ) ) {
+			// A resumed main pass needs the original multisample color, including
+			// with only SSAO active and no bloom, motion blur or liquid capture.
+			attachments[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 		} else {
 			attachments[2].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; // Intermediate storage (not written)
 		}
@@ -2055,7 +2136,11 @@ static void vk_create_render_passes( void )
 		attachments[0].initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		attachments[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
+		// AO reads a 2x2 neighborhood at a different resolution. A per-region
+		// dependency cannot order those reads or the next scratch image reuse.
+		deps[0].dependencyFlags = deps[1].dependencyFlags = 0;
 		VK_CHECK( qvkCreateRenderPass( device, &desc, NULL, &vk.render_pass.menu_blur ) );
+		deps[0].dependencyFlags = deps[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
 		SET_OBJECT_NAME( vk.render_pass.menu_blur, "render pass - menu soft focus", VK_DEBUG_REPORT_OBJECT_TYPE_RENDER_PASS_EXT );
 	}
 
@@ -3699,6 +3784,7 @@ static void init_vulkan_library( void )
 	INIT_DEVICE_FUNCTION(vkCmdBlitImage)
 	INIT_DEVICE_FUNCTION(vkCmdClearAttachments)
 	INIT_DEVICE_FUNCTION(vkCmdCopyBuffer)
+	INIT_DEVICE_FUNCTION(vkCmdUpdateBuffer)
 	INIT_DEVICE_FUNCTION(vkCmdCopyBufferToImage)
 	INIT_DEVICE_FUNCTION(vkCmdCopyImage)
 	INIT_DEVICE_FUNCTION(vkCmdCopyImageToBuffer)
@@ -3881,6 +3967,7 @@ static void deinit_device_functions( void )
 	qvkCmdBlitImage								= NULL;
 	qvkCmdClearAttachments						= NULL;
 	qvkCmdCopyBuffer							= NULL;
+	qvkCmdUpdateBuffer							= NULL;
 	qvkCmdCopyBufferToImage						= NULL;
 	qvkCmdCopyImage								= NULL;
 	qvkCmdCopyImageToBuffer						= NULL;
@@ -4583,15 +4670,318 @@ void vk_init_descriptors( void )
 }
 
 
+// Keep the mapped buffers as the fallback until every device buffer is bound.
+// The two buffers of a slot share its existing command pool and completion fence.
+static void vk_try_stage_geometry( VkDeviceSize size )
+{
+	VkBuffer targets[NUM_COMMAND_BUFFERS] = { VK_NULL_HANDLE };
+	VkPhysicalDeviceProperties props;
+	VkPhysicalDeviceMemoryProperties memory;
+	VkBufferCreateInfo desc;
+	VkMemoryRequirements requirements;
+	VkDeviceSize total;
+	uint32_t type;
+	int i;
+
+	if ( !r_vkGeometryUpload->integer ||
+		( vk.geometry_buffer_allocation.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ) ) {
+		return;
+	}
+	qvkGetPhysicalDeviceProperties( vk.physical_device, &props );
+	if ( props.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ) {
+		return;
+	}
+
+	Com_Memset( &desc, 0, sizeof( desc ) );
+	desc.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	desc.size = size;
+	desc.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+		VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+	desc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	for ( i = 0; i < NUM_COMMAND_BUFFERS; ++i ) {
+		VkBuffer buffer;
+		if ( qvkCreateBuffer( vk.device, &desc, NULL, &buffer ) != VK_SUCCESS ) {
+			goto fallback;
+		}
+		targets[i] = buffer;
+	}
+	qvkGetBufferMemoryRequirements( vk.device, targets[0], &requirements );
+	type = find_memory_type2( requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL );
+	if ( type == ~0U ) {
+		goto fallback;
+	}
+	// Identical buffers have identical memory requirements. Keep this optional
+	// allocation small on low-memory devices, even after an arena resize.
+	total = PAD( requirements.size, requirements.alignment ) * NUM_COMMAND_BUFFERS;
+	qvkGetPhysicalDeviceMemoryProperties( vk.physical_device, &memory );
+	if ( total > 128 * 1024 * 1024 ||
+		total > memory.memoryHeaps[memory.memoryTypes[type].heapIndex].size / 16 ||
+		vk_try_allocate_memory( &vk.geometry_device_allocation, total, type,
+			VK_MEMORY_CATEGORY_GEOMETRY, "device geometry", NULL ) != VK_SUCCESS ) {
+		goto fallback;
+	}
+	for ( i = 0; i < NUM_COMMAND_BUFFERS; ++i ) {
+		if ( qvkBindBufferMemory( vk.device, targets[i], vk.geometry_device_allocation.memory,
+			i * ( total / NUM_COMMAND_BUFFERS ) ) != VK_SUCCESS ) {
+			goto fallback;
+		}
+	}
+	for ( i = 0; i < NUM_COMMAND_BUFFERS; ++i ) {
+		vk.tess[i].geometry_source = vk.tess[i].vertex_buffer;
+		vk.tess[i].vertex_buffer = targets[i];
+	}
+	ri.Printf( PRINT_ALL, "Vulkan: staged geometry, %u MiB device memory\n", (unsigned)( total >> 20 ) );
+	return;
+
+fallback:
+	for ( i = 0; i < NUM_COMMAND_BUFFERS; ++i ) {
+		if ( targets[i] != VK_NULL_HANDLE ) {
+			qvkDestroyBuffer( vk.device, targets[i], NULL );
+		}
+	}
+	vk_free_memory_allocation( &vk.geometry_device_allocation );
+	ri.Printf( PRINT_DEVELOPER, "Vulkan: using mapped geometry directly\n" );
+}
+
+// Index topology and unmodified UVs survive animation. Resolve new batches
+// by their actual tessellated bytes (batches can merge or change order).
+// Never evict a range while another frame might still be reading it.
+#define IQM_STREAM_BYTES (16u * 1024u * 1024u)
+#define IQM_STREAM_ENTRIES 16384u
+typedef struct {
+	uint32_t offset, size;
+} vk_iqm_entry_t;
+
+typedef struct {
+	const srfIQModel_t *order[ARRAY_LEN( tess.iqmOrder )];
+	int count;
+	uint32_t indices, uv;
+} vk_iqm_batch_t;
+
+static struct {
+	VkBuffer buffer;
+	vk_memory_allocation_t allocation;
+	uint32_t used, uploaded;
+	vk_iqm_entry_t entries[IQM_STREAM_ENTRIES];
+	vk_iqm_batch_t batches[2048];
+	byte mirror[IQM_STREAM_BYTES];
+} iqm_stream;
+
+// Reset only at idle points, including map changes and arena rebuilds.
+static void vk_reset_iqm_cache( void )
+{
+	iqm_stream.used = iqm_stream.uploaded = 0;
+	Com_Memset( iqm_stream.entries, 0, sizeof( iqm_stream.entries ) );
+	Com_Memset( iqm_stream.batches, 0, sizeof( iqm_stream.batches ) );
+}
+
+static void vk_create_iqm_cache( void )
+{
+	VkBufferCreateInfo desc;
+	VkBuffer buffer;
+	VkMemoryRequirements requirements;
+	uint32_t type;
+
+	if ( !r_vkIQMCache->integer || vk.tess[0].geometry_source == VK_NULL_HANDLE ) {
+		return;
+	}
+	Com_Memset( &desc, 0, sizeof( desc ) );
+	desc.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	desc.size = IQM_STREAM_BYTES;
+	desc.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+		VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+	desc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if ( qvkCreateBuffer( vk.device, &desc, NULL, &buffer ) != VK_SUCCESS ) {
+		return;
+	}
+	qvkGetBufferMemoryRequirements( vk.device, buffer, &requirements );
+	type = find_memory_type2( requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL );
+	if ( type == ~0U ||
+		vk_try_allocate_memory( &iqm_stream.allocation, requirements.size, type,
+			VK_MEMORY_CATEGORY_GEOMETRY, "IQM streams", NULL ) != VK_SUCCESS ||
+		qvkBindBufferMemory( vk.device, buffer, iqm_stream.allocation.memory, 0 ) != VK_SUCCESS ) {
+		qvkDestroyBuffer( vk.device, buffer, NULL );
+		vk_free_memory_allocation( &iqm_stream.allocation );
+		ri.Printf( PRINT_DEVELOPER, "Vulkan: falling back to dynamic IQM streams\n" );
+		return;
+	}
+	iqm_stream.buffer = buffer;
+	ri.Printf( PRINT_ALL, "Vulkan: resident IQM indices and UVs, %u MiB device memory\n", IQM_STREAM_BYTES >> 20 );
+}
+
+static qboolean vk_cacheable_iqm( void )
+{
+	// A remapped silhouette may coincidentally have the same counts as the
+	// visible mesh. Its index buffer depends on pose and light, never just IQM.
+	return iqm_stream.buffer != VK_NULL_HANDLE && vk.cmd->geometry_source != VK_NULL_HANDLE &&
+		tess.numVertexes > 0 && tess.numVertexes == tess.iqmVertexes &&
+		tess.shader && tess.shader != tr.shadowShader && !tess.shader->numDeforms;
+}
+
+// An ordered list of immutable IQM sections determines every original UV
+// and every rebased index. Only reuse the two static bindings. Poses,
+// generated UVs and caster offsets are deliberately outside this lookup.
+static vk_iqm_batch_t *vk_iqm_batch( void )
+{
+	vk_iqm_batch_t *batch;
+	uint32_t hash = 0;
+	int i;
+	if ( !vertex_cache.mapped || tess.iqmSections <= 0 ||
+		tess.iqmSections > ARRAY_LEN( tess.iqmOrder ) || tess.iqmIndexes != tess.numIndexes ) {
+		return NULL;
+	}
+	for ( i = 0; i < tess.iqmSections; ++i ) {
+		hash = ( hash ^ (uint32_t)( (uintptr_t)tess.iqmOrder[i] >> 3 ) ) * 16777619u;
+	}
+	hash ^= hash >> 16;
+	batch = &iqm_stream.batches[hash & ( ARRAY_LEN( iqm_stream.batches ) - 1 )];
+	if ( batch->count != tess.iqmSections ||
+		memcmp( batch->order, tess.iqmOrder, tess.iqmSections * sizeof( tess.iqmOrder[0] ) ) ) {
+		batch->count = tess.iqmSections;
+		for ( i = 0; i < tess.iqmSections; ++i ) {
+			batch->order[i] = tess.iqmOrder[i];
+		}
+		batch->indices = batch->uv = ~0U;
+	}
+	return batch;
+}
+
+static uint32_t vk_cache_iqm_stream( const void *src, uint32_t size )
+{
+	const byte *data = (const byte *)src;
+	uint32_t hash = size, i;
+	if ( !size || size > IQM_STREAM_BYTES ) {
+		return ~0U;
+	}
+	// A cheap sampled hash only selects candidates. Always check every byte.
+	for ( i = 0; i < 12; ++i ) {
+		hash = ( hash ^ data[( size - 1 ) * i / 11] ) * 16777619u;
+	}
+	hash ^= hash >> 16;
+	for ( i = 0; i < 16; ++i ) {
+		vk_iqm_entry_t *entry = &iqm_stream.entries[( hash + i ) & ( IQM_STREAM_ENTRIES - 1 )];
+		if ( !entry->size ) {
+			const uint32_t bytes = PAD( size, 4 );
+			if ( bytes > IQM_STREAM_BYTES - iqm_stream.used ) {
+				break;
+			}
+			entry->offset = iqm_stream.used;
+			entry->size = size;
+			Com_Memcpy( iqm_stream.mirror + entry->offset, data, size );
+			Com_Memset( iqm_stream.mirror + entry->offset + size, 0, bytes - size );
+			iqm_stream.used += bytes;
+			return entry->offset;
+		}
+		if ( entry->size == size && !memcmp( iqm_stream.mirror + entry->offset, data, size ) ) {
+			return entry->offset;
+		}
+	}
+	return ~0U;
+}
+
+static void vk_release_vertex_cache( void )
+{
+	int i;
+	for ( i = 0; i < NUM_COMMAND_BUFFERS; ++i ) tr_vertex_audit_clear( &vertex_cache.audit[i] );
+	if ( vertex_cache.mapped ) {
+		qvkUnmapMemory( vk.device, vertex_cache.source_memory.memory );
+	}
+	if ( vertex_cache.source ) {
+		qvkDestroyBuffer( vk.device, vertex_cache.source, NULL );
+	}
+	if ( vertex_cache.device ) {
+		qvkDestroyBuffer( vk.device, vertex_cache.device, NULL );
+	}
+	vk_free_memory_allocation( &vertex_cache.source_memory );
+	vk_free_memory_allocation( &vertex_cache.device_memory );
+	Com_Memset( &vertex_cache, 0, sizeof( vertex_cache ) );
+}
+
+static qboolean vk_vertex_cache_buffer( VkBuffer *buffer, vk_memory_allocation_t *memory,
+	VkBufferUsageFlags usage, VkMemoryPropertyFlags properties )
+{
+	VkBufferCreateInfo desc;
+	VkBuffer created;
+	VkMemoryRequirements requirements;
+	VkPhysicalDeviceMemoryProperties heaps;
+	uint32_t type;
+
+	Com_Memset( &desc, 0, sizeof( desc ) );
+	desc.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	desc.size = vertex_cache.slotBytes * NUM_COMMAND_BUFFERS;
+	desc.usage = usage;
+	desc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if ( qvkCreateBuffer( vk.device, &desc, NULL, &created ) != VK_SUCCESS ) {
+		return qfalse;
+	}
+	*buffer = created;
+	qvkGetBufferMemoryRequirements( vk.device, created, &requirements );
+	type = find_memory_type2( requirements.memoryTypeBits, properties, NULL );
+	qvkGetPhysicalDeviceMemoryProperties( vk.physical_device, &heaps );
+	return type != ~0U && requirements.size <= heaps.memoryHeaps[heaps.memoryTypes[type].heapIndex].size / 64 &&
+		vk_try_allocate_memory( memory, requirements.size, type, VK_MEMORY_CATEGORY_GEOMETRY,
+			"vertex cache", NULL ) == VK_SUCCESS &&
+		qvkBindBufferMemory( vk.device, created, memory->memory, 0 ) == VK_SUCCESS;
+}
+
+static qboolean vk_try_vertex_cache( uint32_t slotMiB )
+{
+	void *mapped;
+	vertex_cache.slotBytes = slotMiB << 20;
+	// Comparing against write-combined upload memory can stall the CPU.
+	// Require cached coherent host memory and leave the old arena untouched.
+	if ( !vk_vertex_cache_buffer( &vertex_cache.source, &vertex_cache.source_memory, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT ) ||
+		!vk_vertex_cache_buffer( &vertex_cache.device, &vertex_cache.device_memory,
+			VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ) ||
+		qvkMapMemory( vk.device, vertex_cache.source_memory.memory, 0, VK_WHOLE_SIZE, 0, &mapped ) != VK_SUCCESS ) {
+		vk_release_vertex_cache();
+		return qfalse;
+	}
+	vertex_cache.mapped = (byte *)mapped;
+	ri.Printf( PRINT_ALL, "Vulkan: resident vertex attributes, %u MiB per command slot\n", slotMiB );
+	return qtrue;
+}
+
+static void vk_create_vertex_cache( void )
+{
+	VkPhysicalDeviceMemoryProperties heaps;
+	VkDeviceSize largest = 0;
+	uint32_t i, slotMiB;
+	if ( !r_vkVertexCache->integer || !vk.tess[0].geometry_source ) return;
+	qvkGetPhysicalDeviceMemoryProperties( vk.physical_device, &heaps );
+	for ( i = 0; i < heaps.memoryHeapCount; ++i ) {
+		if ( ( heaps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT ) &&
+			heaps.memoryHeaps[i].size > largest ) largest = heaps.memoryHeaps[i].size;
+	}
+	slotMiB = tr_vertex_budget_mib( largest >> 20, NUM_COMMAND_BUFFERS, r_vkVertexCacheMegs->integer );
+	if ( vk_try_vertex_cache( slotMiB ) ) return;
+	if ( slotMiB > 24 && vk_try_vertex_cache( 24 ) ) return;
+	ri.Printf( PRINT_DEVELOPER, "Vulkan: falling back to streamed vertex attributes\n" );
+}
+
 static void vk_release_geometry_buffers( void )
 {
 	int i;
 
+	vk_release_vertex_cache();
+	if ( iqm_stream.buffer != VK_NULL_HANDLE ) {
+		qvkDestroyBuffer( vk.device, iqm_stream.buffer, NULL );
+		iqm_stream.buffer = VK_NULL_HANDLE;
+		vk_free_memory_allocation( &iqm_stream.allocation );
+		vk_reset_iqm_cache();
+	}
+
 	for ( i = 0; i < NUM_COMMAND_BUFFERS; i++ ) {
 		qvkDestroyBuffer( vk.device, vk.tess[i].vertex_buffer, NULL );
 		vk.tess[i].vertex_buffer = VK_NULL_HANDLE;
+		if ( vk.tess[i].geometry_source != VK_NULL_HANDLE ) {
+			qvkDestroyBuffer( vk.device, vk.tess[i].geometry_source, NULL );
+			vk.tess[i].geometry_source = VK_NULL_HANDLE;
+		}
 	}
 
+	vk_free_memory_allocation( &vk.geometry_device_allocation );
 	vk_free_memory_allocation( &vk.geometry_buffer_allocation );
 }
 
@@ -4617,7 +5007,8 @@ static void vk_create_geometry_buffers( VkDeviceSize size )
 
 	for ( i = 0 ; i < NUM_COMMAND_BUFFERS; i++ ) {
 		desc.size = size;
-		desc.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+		desc.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+			VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
 		VK_CHECK( qvkCreateBuffer( vk.device, &desc, NULL, &vk.tess[i].vertex_buffer ) );
 
 		qvkGetBufferMemoryRequirements( vk.device, vk.tess[i].vertex_buffer, &vb_memory_requirements );
@@ -4633,7 +5024,7 @@ static void vk_create_geometry_buffers( VkDeviceSize size )
 	vertex_buffer_offset = 0;
 
 	for ( i = 0 ; i < NUM_COMMAND_BUFFERS; i++ ) {
-		qvkBindBufferMemory( vk.device, vk.tess[i].vertex_buffer, vk.geometry_buffer_allocation.memory, vertex_buffer_offset );
+		VK_CHECK( qvkBindBufferMemory( vk.device, vk.tess[i].vertex_buffer, vk.geometry_buffer_allocation.memory, vertex_buffer_offset ) );
 		vk.tess[i].vertex_buffer_ptr = (byte*)data + vertex_buffer_offset;
 		vk.tess[i].vertex_buffer_offset = 0;
 		vertex_buffer_offset += vb_memory_requirements.size;
@@ -4641,7 +5032,10 @@ static void vk_create_geometry_buffers( VkDeviceSize size )
 		SET_OBJECT_NAME( vk.tess[i].vertex_buffer, va( "geometry buffer %i", i ), VK_DEBUG_REPORT_OBJECT_TYPE_BUFFER_EXT );
 	}
 
-	vk.geometry_buffer_size = vb_memory_requirements.size;
+	vk.geometry_buffer_size = size;
+	vk_try_stage_geometry( size );
+	vk_create_iqm_cache();
+	vk_create_vertex_cache();
 
 	vk_reset_transient_stats();
 }
@@ -4971,6 +5365,11 @@ static void vk_create_shader_modules( void )
 	vk.modules.blend_fs = SHADER_MODULE( blend_frag_spv );
 	vk.modules.motion_blur_fs = SHADER_MODULE( motion_blur_frag_spv );
 	vk.modules.menu_blur_fs = SHADER_MODULE( menu_blur_frag_spv );
+	if ( r_ssao && r_ssao->integer && vk.fboActive ) {
+		vk.modules.ssao_fs = SHADER_MODULE_OPTIONAL( ssao_frag_spv, sizeof( ssao_frag_spv ), "SSAO half" );
+		vk.modules.ssao_resolve_fs = SHADER_MODULE_OPTIONAL( ssao_resolve_frag_spv,
+			sizeof( ssao_resolve_frag_spv ), "SSAO resolve" );
+	}
 	vk.modules.world_outline_fs = SHADER_MODULE( world_outline_frag_spv );
 	if ( r_globalFog && r_globalFog->integer ) {
 		vk.modules.global_fog_fs = SHADER_MODULE_OPTIONAL( global_fog_frag_spv,
@@ -5002,10 +5401,22 @@ static void vk_create_shader_modules( void )
 }
 
 
+static qboolean vk_compact_shadow_xyz_supported( void )
+{
+#ifdef __APPLE__ // Portability devices may require extra stride alignment.
+	return qfalse;
+#else
+	VkFormatProperties props;
+	qvkGetPhysicalDeviceFormatProperties( vk.physical_device, VK_FORMAT_R32G32B32_SFLOAT, &props );
+	return ( props.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT ) ? qtrue : qfalse;
+#endif
+}
+
 static void vk_alloc_persistent_pipelines( void )
 {
 	unsigned int state_bits;
 	Vk_Pipeline_Def def;
+	const qboolean compactSupported = vk_compact_shadow_xyz_supported();
 
 	// skybox
 	{
@@ -5023,19 +5434,25 @@ static void vk_alloc_persistent_pipelines( void )
 	{
 		cullType_t cull_types[2] = { CT_FRONT_SIDED, CT_BACK_SIDED };
 		qboolean mirror_flags[2] = { qfalse, qtrue };
-		int i, j;
+		int i, j, compact;
 
 		Com_Memset(&def, 0, sizeof(def));
 		def.polygon_offset = qfalse;
 		def.state_bits = 0;
-		def.shader_type = TYPE_SIGNLE_TEXTURE;
+		// Stencil volume edges never write color. Only fetch the extruded positions.
+		def.shader_type = TYPE_COLOR_WHITE;
 		def.shadow_phase = SHADOW_EDGES;
 
-		for (i = 0; i < 2; i++) {
-			def.face_culling = cull_types[i];
-			for (j = 0; j < 2; j++) {
-				def.mirror = mirror_flags[j];
-				vk.shadow_volume_pipelines[i][j] = vk_find_pipeline_ext( 0, &def, r_shadows->integer ? qtrue: qfalse );
+		// Keep both pipeline keys so r_stencilTransfer can switch at runtime.
+		vk.compact_stencil_xyz = compactSupported;
+		for ( compact = 0; compact <= (int)compactSupported; ++compact ) {
+			def.compact_caster_xyz = compact ? qtrue : qfalse;
+			for ( i = 0; i < 2; ++i ) {
+				def.face_culling = cull_types[i];
+				for ( j = 0; j < 2; ++j ) {
+					def.mirror = mirror_flags[j];
+					vk.shadow_volume_pipelines[compact][i][j] = vk_find_pipeline_ext( 0, &def, r_shadows->integer ? qtrue : qfalse );
+				}
 			}
 		}
 	}
@@ -5124,6 +5541,28 @@ static void vk_alloc_persistent_pipelines( void )
 						def.shader_type = TYPE_SIGNLE_TEXTURE_LIGHTING_LINEAR;
 						vk.dlight1_pipelines_x[i][j][k][l] = vk_find_pipeline_ext( 0, &def, qfalse );
 					}
+				}
+			}
+		}
+
+		// color.vert consumes just position and the existing MVP push constant.
+		Com_Memset( &def, 0, sizeof( def ) );
+		def.state_bits = GLS_DEPTHMASK_TRUE;
+		def.shader_type = TYPE_COLOR_WHITE;
+		for ( i = 0; i < ARRAY_LEN( vk.caster_depth_pipeline ); ++i ) {
+			def.face_culling = (cullType_t)i;
+			vk.caster_depth_pipeline[i] = vk_find_pipeline_ext( 0, &def, qfalse );
+		}
+		{
+			cvar_t *compact = ri.Cvar_Get( "r_vkCompactShadowXYZ", "1", CVAR_ARCHIVE_ND | CVAR_LATCH );
+			ri.Cvar_CheckRange( compact, "0", "1", CV_INTEGER );
+			ri.Cvar_SetDescription( compact, "Pack biased opaque shadow positions as three full-precision floats in Vulkan." );
+			vk.compact_caster_xyz = compact->integer && compactSupported ? qtrue : qfalse;
+			if ( vk.compact_caster_xyz ) {
+				def.compact_caster_xyz = qtrue;
+				for ( i = 0; i < ARRAY_LEN( vk.caster_compact_pipeline ); ++i ) {
+					def.face_culling = (cullType_t)i;
+					vk.caster_compact_pipeline[i] = vk_find_pipeline_ext( 0, &def, qfalse );
 				}
 			}
 		}
@@ -5577,6 +6016,15 @@ void vk_update_post_process_pipelines( void )
 			vk_create_post_process_pipeline( 13, vk.menu_blur_width[0], vk.menu_blur_height[0] );
 			vk_create_post_process_pipeline( 14, vk.menu_blur_width[1], vk.menu_blur_height[1] );
 			vk_create_post_process_pipeline( 15, glConfig.vidWidth, glConfig.vidHeight );
+			if ( r_ssao && r_ssao->integer && vk.modules.ssao_fs != VK_NULL_HANDLE &&
+				vk.modules.ssao_resolve_fs != VK_NULL_HANDLE && vk.depth_fade_image_view != VK_NULL_HANDLE ) {
+				vk_create_post_process_pipeline( 16, vk.menu_blur_width[0], vk.menu_blur_height[0] );
+				vk_create_post_process_pipeline( 17, glConfig.vidWidth, glConfig.vidHeight );
+				if ( vk.ssao_pipeline && vk.ssao_resolve_pipeline ) {
+					ri.Printf( PRINT_ALL, "Vulkan SSAO: ready (%ux%u, depth-aware resolve)\n",
+						(unsigned)vk.menu_blur_width[0], (unsigned)vk.menu_blur_height[0] );
+				}
+			}
 		}
 		// update capture pipeline
 		vk_create_post_process_pipeline( 3, gls.captureWidth, gls.captureHeight );
@@ -6189,6 +6637,11 @@ static void create_dlight_shadow_attachment( uint32_t width, uint32_t height, Vk
 	create_desc.samples = VK_SAMPLE_COUNT_1_BIT;
 	create_desc.tiling = VK_IMAGE_TILING_OPTIMAL;
 	create_desc.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	if ( image == &vk.csm_world_image ) {
+		create_desc.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	} else if ( image == &vk.csm_shadow_image ) {
+		create_desc.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	}
 	create_desc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	create_desc.queueFamilyIndexCount = 0;
 	create_desc.pQueueFamilyIndices = NULL;
@@ -6328,7 +6781,8 @@ static void vk_create_attachments( void )
 			create_color_attachment( glConfig.vidWidth, glConfig.vidHeight, vkSamples, vk.color_format,
 				VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &vk.msaa_image, &vk.msaa_image_view, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 				!( r_bloom->integer || ( r_motionBlur && r_motionBlur->integer ) ||
-					( r_liquid && r_liquid->integer ) ) );
+					( r_liquid && r_liquid->integer ) ||
+					( r_ssao && r_ssao->integer && vk_depth_fade_resolve_supported() ) ) );
 		}
 
 		// Dedicated post-output capture target keeps screenshots SDR and independent
@@ -6369,6 +6823,11 @@ static void vk_create_attachments( void )
 	if ( vk_csm_shadow_atlas_layout( &csmShadowLayout ) ) {
 		create_dlight_shadow_attachment( csmShadowLayout.width, csmShadowLayout.height,
 			&vk.csm_shadow_image, &vk.csm_shadow_image_view );
+		// Cap the extra depth allocation for oversized custom atlases.
+		if ( r_csmWorldCache->integer && csmShadowLayout.width * csmShadowLayout.height <= 4096 * 1024 ) {
+			create_dlight_shadow_attachment( csmShadowLayout.width, csmShadowLayout.height,
+				&vk.csm_world_image, &vk.csm_world_image_view );
+		}
 		vk_store_csm_shadow_atlas_layout( &csmShadowLayout );
 		ri.Printf( PRINT_ALL, "...sky-sun shadow atlas %ix%i (%i px cascades, %i cascades)\n",
 			csmShadowLayout.width, csmShadowLayout.height,
@@ -6546,6 +7005,10 @@ static void vk_create_framebuffers( void )
 		desc.height = vk.csm_shadow_atlas_height;
 		framebufferAttachments[0] = vk.csm_shadow_image_view;
 		VK_CHECK( qvkCreateFramebuffer( vk.device, &desc, NULL, &vk.framebuffers.csm_shadow ) );
+		if ( vk.csm_world_image_view ) {
+			framebufferAttachments[0] = vk.csm_world_image_view;
+			VK_CHECK( qvkCreateFramebuffer( vk.device, &desc, NULL, &vk.framebuffers.csm_world ) );
+		}
 		SET_OBJECT_NAME( vk.framebuffers.csm_shadow, "framebuffer - csm shadow atlas", VK_DEBUG_REPORT_OBJECT_TYPE_FRAMEBUFFER_EXT );
 	}
 
@@ -6850,6 +7313,10 @@ static void vk_destroy_framebuffers( void ) {
 		vk.framebuffers.spot_shadow = VK_NULL_HANDLE;
 	}
 
+	if ( vk.framebuffers.csm_world != VK_NULL_HANDLE ) {
+		qvkDestroyFramebuffer( vk.device, vk.framebuffers.csm_world, NULL );
+		vk.framebuffers.csm_world = VK_NULL_HANDLE;
+	}
 	if ( vk.framebuffers.csm_shadow != VK_NULL_HANDLE ) {
 		qvkDestroyFramebuffer( vk.device, vk.framebuffers.csm_shadow, NULL );
 		vk.framebuffers.csm_shadow = VK_NULL_HANDLE;
@@ -7109,6 +7576,13 @@ void vk_initialize( void )
 			ri.Printf( PRINT_ALL, "...BAR memory size: %iMB\n", (int)((maxBARSize + (1024 * 1024) - 1) / (1024 * 1024)) );
 #endif
 		}
+		// A ten-player scene with point shadows can cross both 8 and 16 MiB
+		// when the first light is fired. Growing mid-frame drains the queue
+		// and discards that frame. Leave small devices on the existing policy.
+		if ( r_vkGeometryUpload->integer && props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+			maxDedicatedSize >= 4096ULL * 1024 * 1024 ) {
+			vk.defaults.geometry_size = 32 * 1024 * 1024;
+		}
 	}
 
 	// fill glConfig information
@@ -7254,6 +7728,7 @@ void vk_initialize( void )
 	{
 		vk.tess[i].command_pool = vk_create_transient_command_pool( va( "frame command pool %i", i ) );
 		vk_allocate_primary_command_buffer( vk.tess[i].command_pool, &vk.tess[i].command_buffer, va( "frame command buffer %i", i ) );
+		vk_allocate_primary_command_buffer( vk.tess[i].command_pool, &vk.tess[i].geometry_commands, va( "geometry upload %i", i ) );
 	}
 
 	//
@@ -7501,6 +7976,7 @@ static void vk_destroy_attachments( void )
 	vk_destroy_image_and_view( &vk.depth_fade_image, &vk.depth_fade_image_view );
 	vk_destroy_image_and_view( &vk.dlight_shadow_image, &vk.dlight_shadow_image_view );
 	vk_destroy_image_and_view( &vk.spot_shadow_image, &vk.spot_shadow_image_view );
+	vk_destroy_image_and_view( &vk.csm_world_image, &vk.csm_world_image_view );
 	vk_destroy_image_and_view( &vk.csm_shadow_image, &vk.csm_shadow_image_view );
 	vk_destroy_image_and_view( &vk.screenMap.color_image, &vk.screenMap.color_image_view );
 	vk_destroy_image_and_view( &vk.screenMap.color_image_msaa, &vk.screenMap.color_image_view_msaa );
@@ -7668,6 +8144,14 @@ static void vk_destroy_pipelines( qboolean resetCounter )
 		vk.liquid_snapshot_pipeline = VK_NULL_HANDLE;
 	}
 
+	if ( vk.ssao_pipeline != VK_NULL_HANDLE ) {
+		qvkDestroyPipeline( vk.device, vk.ssao_pipeline, NULL );
+		vk.ssao_pipeline = VK_NULL_HANDLE;
+	}
+	if ( vk.ssao_resolve_pipeline != VK_NULL_HANDLE ) {
+		qvkDestroyPipeline( vk.device, vk.ssao_resolve_pipeline, NULL );
+		vk.ssao_resolve_pipeline = VK_NULL_HANDLE;
+	}
 	if ( vk.world_outline_pipeline != VK_NULL_HANDLE ) {
 		qvkDestroyPipeline( vk.device, vk.world_outline_pipeline, NULL );
 		vk.world_outline_pipeline = VK_NULL_HANDLE;
@@ -7836,6 +8320,14 @@ void vk_shutdown( refShutdownCode_t code )
 	 * only one with no matching destroy, so every vid_restart leaked one. */
 	qvkDestroyShaderModule(vk.device, vk.modules.menu_blur_fs, NULL);
 	vk.modules.menu_blur_fs = VK_NULL_HANDLE;
+	if ( vk.modules.ssao_fs != VK_NULL_HANDLE ) {
+		qvkDestroyShaderModule( vk.device, vk.modules.ssao_fs, NULL );
+		vk.modules.ssao_fs = VK_NULL_HANDLE;
+	}
+	if ( vk.modules.ssao_resolve_fs != VK_NULL_HANDLE ) {
+		qvkDestroyShaderModule( vk.device, vk.modules.ssao_resolve_fs, NULL );
+		vk.modules.ssao_resolve_fs = VK_NULL_HANDLE;
+	}
 	qvkDestroyShaderModule(vk.device, vk.modules.world_outline_fs, NULL);
 	if ( vk.modules.global_fog_fs != VK_NULL_HANDLE ) {
 		qvkDestroyShaderModule( vk.device, vk.modules.global_fog_fs, NULL );
@@ -7885,6 +8377,9 @@ void vk_release_resources( void ) {
 	int i, j;
 
 	vk_wait_idle();
+	vk_reset_iqm_cache();
+	for ( i = 0; i < NUM_COMMAND_BUFFERS; ++i ) tr_vertex_audit_clear( &vertex_cache.audit[i] );
+	Com_Memset( vertex_cache.slot, 0, sizeof( vertex_cache.slot ) );
 
 	for (i = 0; i < vk_world.num_image_chunks; i++) {
 		vk_free_memory_allocation( &vk_world.image_chunks[i].allocation );
@@ -7938,7 +8433,6 @@ void vk_release_resources( void ) {
 	vk_reset_transient_stats();
 }
 
-#if 0
 static void record_buffer_memory_barrier(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize size, VkDeviceSize offset,
 		VkPipelineStageFlags src_stages, VkPipelineStageFlags dst_stages,
 		VkAccessFlags src_access, VkAccessFlags dst_access) {
@@ -7956,7 +8450,6 @@ static void record_buffer_memory_barrier(VkCommandBuffer cb, VkBuffer buffer, Vk
 
 	qvkCmdPipelineBarrier( cb, src_stages, dst_stages, 0, 0, NULL, 1, &barrier, 0, NULL );
 }
-#endif
 
 void vk_create_image( image_t *image, int width, int height, int mip_levels ) {
 
@@ -8411,6 +8904,26 @@ void vk_create_post_process_pipeline( int program_index, uint32_t width, uint32_
 			samples = vkSamples;
 			pipeline_name = "bloom blend cel-outline pipeline";
 			blend = qtrue;
+			break;
+		case 16: // half-resolution occlusion using the idle menu scratch buffer
+			pipeline = &vk.ssao_pipeline;
+			fsmodule = vk.modules.ssao_fs;
+			renderpass = vk.render_pass.menu_blur;
+			layout = vk.pipeline_layout_post_process;
+			samples = VK_SAMPLE_COUNT_1_BIT;
+			pipeline_name = "SSAO half pipeline";
+			blend = qfalse;
+			optional = qtrue;
+			break;
+		case 17: // depth-aware resolve directly over the opaque scene
+			pipeline = &vk.ssao_resolve_pipeline;
+			fsmodule = vk.modules.ssao_resolve_fs;
+			renderpass = vk.render_pass.main_load;
+			layout = vk.pipeline_layout_post_process;
+			samples = vkSamples;
+			pipeline_name = "SSAO resolve pipeline";
+			blend = qtrue;
+			optional = qtrue;
 			break;
 		case 13: // menu soft focus: full frame down to the half-resolution step
 			pipeline = &vk.menu_blur_half_pipeline;
@@ -8892,7 +9405,10 @@ void vk_create_post_process_pipeline( int program_index, uint32_t width, uint32_
 	attachment_blend_state.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
 	if ( blend ) {
 		attachment_blend_state.blendEnable = VK_TRUE;
-		if ( program_index == 5 || program_index == 10 || program_index == 15 ) {
+		if ( program_index == 5 || program_index == 10 || program_index == 15 || program_index == 17 ) {
+			if ( program_index == 17 ) {
+				attachment_blend_state.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+			}
 			attachment_blend_state.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
 			attachment_blend_state.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
 			attachment_blend_state.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
@@ -9637,8 +10153,13 @@ VkPipeline create_pipeline( const Vk_Pipeline_Def *def, renderPass_t renderPassI
 		case TYPE_COLOR_WHITE:
 		case TYPE_COLOR_GREEN:
 		case TYPE_COLOR_RED:
-			push_bind( 0, sizeof( vec4_t ) );					// xyz array
-			push_attr( 0, 0, VK_FORMAT_R32G32B32A32_SFLOAT );
+			if ( def->compact_caster_xyz ) {
+				push_bind( 0, sizeof( vec3_t ) );
+				push_attr( 0, 0, VK_FORMAT_R32G32B32_SFLOAT );
+			} else {
+				push_bind( 0, sizeof( vec4_t ) );
+				push_attr( 0, 0, VK_FORMAT_R32G32B32A32_SFLOAT );
+			}
 			break;
 
 		case TYPE_LIQUID:
@@ -10190,6 +10711,13 @@ VkPipeline create_pipeline( const Vk_Pipeline_Def *def, renderPass_t renderPassI
 	create_info.pNext = NULL;
 	create_info.flags = 0;
 	create_info.stageCount = ARRAY_LEN(shader_stages);
+	// Only the opaque shadow maps omit the fragment stage.
+	if ( def->shader_type == TYPE_COLOR_WHITE &&
+		( renderPassIndex == RENDER_PASS_DLIGHT_SHADOW ||
+		  renderPassIndex == RENDER_PASS_SPOT_SHADOW ||
+		  renderPassIndex == RENDER_PASS_CSM_SHADOW ) ) {
+		create_info.stageCount = 1;
+	}
 	create_info.pStages = shader_stages;
 	create_info.pVertexInputState = &vertex_input_state;
 	create_info.pInputAssemblyState = &input_assembly_state;
@@ -10540,6 +11068,32 @@ static void vk_bind_index_attr( int index )
 static void vk_bind_attr( int index, unsigned int item_size, const void *src ) {
 	const uint32_t offset = PAD( vk.cmd->vertex_buffer_offset, 32 );
 	const uint32_t size = tess.numVertexes * item_size;
+	if ( src == tess.texCoords[0] && item_size == sizeof( vec2_t ) && vk_cacheable_iqm() ) {
+		vk_iqm_batch_t *batch = vk_iqm_batch();
+		const uint32_t cached = batch && batch->uv != ~0U ? batch->uv : vk_cache_iqm_stream( src, size );
+		if ( cached != ~0U ) {
+			if ( batch ) {
+				batch->uv = cached;
+			}
+			vk.cmd->attr_buffer[index] = iqm_stream.buffer;
+			vk.cmd->buf_offset[index] = cached;
+			vk.cmd->iqm_uv_bytes += size;
+			vk_bind_index_attr( index );
+			return;
+		}
+	}
+	if ( vertex_cache.mapped && size >= TR_VERTEX_CACHE_MIN ) {
+		const uint32_t slot = (uint32_t)( vk.cmd - vk.tess );
+		const uint32_t base = slot * vertex_cache.slotBytes;
+		const uint32_t cached = tr_vertex_cache_store_sized( &vertex_cache.slot[slot], vertex_cache.mapped + base, src, size, vertex_cache.slotBytes );
+		if ( cached != ~0U ) {
+			vk.cmd->attr_buffer[index] = vertex_cache.device;
+			vk.cmd->buf_offset[index] = base + cached;
+			vk_bind_index_attr( index );
+			return;
+		}
+	}
+	vk.cmd->attr_buffer[index] = vk.cmd->vertex_buffer;
 
 	if ( offset + size > vk.geometry_buffer_size ) {
 		// schedule geometry buffer resize
@@ -10604,7 +11158,45 @@ void vk_bind_index( void )
 
 void vk_bind_index_ext( const int numIndexes, const uint32_t *indexes )
 {
-	uint32_t offset	= vk_tess_index( numIndexes, indexes );
+	uint32_t offset;
+
+	// Transient tessellator batches use local indices. Static and soft VBO
+	// ranges may address a much larger mesh and stay on vk_tess_index (32-bit).
+	if ( numIndexes > 0 && numIndexes <= SHADER_MAX_INDEXES ) {
+		const uint32_t bytes = PAD( numIndexes * sizeof( uint16_t ), 4 );
+		offset = PAD( vk.cmd->vertex_buffer_offset, 4 );
+		if ( offset + bytes <= vk.geometry_buffer_size ) {
+			static uint16_t compact[SHADER_MAX_INDEXES];
+			const qboolean resident = indexes == tess.indexes && numIndexes == tess.numIndexes && vk_cacheable_iqm();
+			vk_iqm_batch_t *batch = resident ? vk_iqm_batch() : NULL;
+			uint16_t *dst = resident ? compact : (uint16_t *)( vk.cmd->vertex_buffer_ptr + offset );
+			const uint32_t resolved = batch ? batch->indices : ~0U;
+			const uint32_t high = resolved != ~0U ? 0 : tr_pack_indices( dst, indexes, numIndexes );
+			if ( !( high >> 16 ) ) {
+				const uint32_t length = numIndexes * sizeof( uint16_t );
+				const uint32_t cached = resolved != ~0U ? resolved :
+					( resident ? vk_cache_iqm_stream( compact, length ) : ~0U );
+				if ( cached != ~0U ) {
+					if ( batch ) {
+						batch->indices = cached;
+					}
+					qvkCmdBindIndexBuffer( vk.cmd->command_buffer, iqm_stream.buffer, cached, VK_INDEX_TYPE_UINT16 );
+					vk.cmd->iqm_index_bytes += length;
+				} else {
+					if ( resident ) {
+						Com_Memcpy( vk.cmd->vertex_buffer_ptr + offset, compact, length );
+					}
+					vk.cmd->vertex_buffer_offset = offset + bytes;
+					qvkCmdBindIndexBuffer( vk.cmd->command_buffer, vk.cmd->vertex_buffer, offset, VK_INDEX_TYPE_UINT16 );
+				}
+				// The cached binding is only valid for 32-bit draws.
+				vk.cmd->curr_index_buffer = VK_NULL_HANDLE;
+				vk.cmd->num_indexes = numIndexes;
+				return;
+			}
+		}
+	}
+	offset = vk_tess_index( numIndexes, indexes );
 	if ( offset != ~0U ) {
 		vk_bind_index_buffer( vk.cmd->vertex_buffer, offset );
 		vk.cmd->num_indexes = numIndexes;
@@ -10614,6 +11206,70 @@ void vk_bind_index_ext( const int numIndexes, const uint32_t *indexes )
 	}
 }
 
+
+void vk_rebind_shadow_xyz( VkBuffer buffer, VkDeviceSize offset )
+{
+	vk.cmd->attr_buffer[0] = buffer;
+	vk.cmd->buf_offset[0] = offset;
+	qvkCmdBindVertexBuffers( vk.cmd->command_buffer, 0, 1, &buffer, &offset );
+}
+
+// Keep tess.xyz intact and route the packed stream through the same vertex
+// cache. color.vert consumes three full-precision floats in either layout.
+static void vk_bind_compact_xyz( void )
+{
+	static vec3_t xyz[ARRAY_LEN( tess.xyz )];
+	int i;
+
+	for ( i = 0; i < tess.numVertexes; ++i ) {
+		VectorCopy( tess.xyz[i], xyz[i] );
+	}
+	bind_base = -1;
+	bind_count = 0;
+	vk_bind_attr( 0, sizeof( xyz[0] ), xyz );
+	qvkCmdBindVertexBuffers( vk.cmd->command_buffer, 0, 1, vk.cmd->attr_buffer, vk.cmd->buf_offset );
+}
+
+void vk_bind_compact_caster_xyz( void )
+{
+	vk_bind_compact_xyz();
+	vk.cmd->compact_caster_batches++;
+	if ( tess.iqmVertexes == tess.numVertexes ) {
+		vk.cmd->compact_caster_iqm++;
+	}
+	vk.cmd->compact_caster_saved += tess.numVertexes * ( sizeof( tess.xyz[0] ) - sizeof( vec3_t ) );
+}
+
+// Bind once per volume, then share both streams between the ordered stencil
+// draws. Return the actual layout, which also selects the matching pipelines.
+qboolean vk_bind_stencil_volume( void )
+{
+	const uint32_t before = rb_stencilProfile ? vk_geometry_bytes() : 0;
+	qboolean compact = vk.compact_stencil_xyz && ( R_StencilTransferMode() & STENCIL_COMPACT ) ? qtrue : qfalse;
+#ifdef USE_VBO
+	if ( tess.vboIndex ) {
+		vk_bind_index();
+		vk_bind_geometry( TESS_XYZ );
+		return qfalse;
+	}
+#endif
+	vk_bind_index();
+	if ( compact ) {
+		vk_bind_compact_xyz();
+	} else {
+		vk_bind_geometry( TESS_XYZ );
+	}
+	if ( rb_stencilProfile ) {
+		// vk_bind_index_ext invalidates the 32-bit binding on packed draws.
+		const int indexSize = vk.cmd->curr_index_buffer == VK_NULL_HANDLE ? 2 : 4;
+		rb_stencilProfile->xyzBytes += tess.numVertexes * ( compact ? 12 : 16 );
+		rb_stencilProfile->indexBytes += vk.cmd->num_indexes * indexSize;
+		rb_stencilProfile->uploadBytes += vk_geometry_bytes() - before;
+		rb_stencilProfile->compact += compact;
+		rb_stencilProfile->streamed++;
+	}
+	return compact;
+}
 
 void vk_bind_geometry( uint32_t flags )
 {
@@ -10674,8 +11330,6 @@ void vk_bind_geometry( uint32_t flags )
 	} else
 #endif // USE_VBO
 	{
-		shade_bufs[0] = shade_bufs[1] = shade_bufs[2] = shade_bufs[3] = shade_bufs[4] = shade_bufs[5] = shade_bufs[6] = shade_bufs[7] = vk.cmd->vertex_buffer;
-
 		if ( flags & TESS_XYZ ) {
 			vk_bind_attr(0, sizeof(tess.xyz[0]), &tess.xyz[0]);
 		}
@@ -10708,7 +11362,7 @@ void vk_bind_geometry( uint32_t flags )
 			vk_bind_attr(7, sizeof( color4ub_t ), tess.svars.colors[2][0].rgba);
 		}
 
-		qvkCmdBindVertexBuffers( vk.cmd->command_buffer, bind_base, bind_count, shade_bufs, vk.cmd->buf_offset + bind_base );
+		qvkCmdBindVertexBuffers( vk.cmd->command_buffer, bind_base, bind_count, vk.cmd->attr_buffer + bind_base, vk.cmd->buf_offset + bind_base );
 	}
 }
 
@@ -10733,13 +11387,11 @@ void vk_bind_lighting( int stage, int bundle )
 	else
 #endif // USE_VBO
 	{
-		shade_bufs[0] = shade_bufs[1] = shade_bufs[2] = vk.cmd->vertex_buffer;
-
 		vk_bind_attr( 0, sizeof( tess.xyz[0] ), &tess.xyz[0] );
 		vk_bind_attr( 1, sizeof( vec2_t ), tess.svars.texcoordPtr[ bundle ] );
 		vk_bind_attr( 2, sizeof( tess.normal[0] ), tess.normal );
 
-		qvkCmdBindVertexBuffers( vk.cmd->command_buffer, bind_base, bind_count, shade_bufs, vk.cmd->buf_offset + bind_base );
+		qvkCmdBindVertexBuffers( vk.cmd->command_buffer, bind_base, bind_count, vk.cmd->attr_buffer + bind_base, vk.cmd->buf_offset + bind_base );
 	}
 }
 
@@ -11115,7 +11767,7 @@ static void vk_begin_render_pass( VkRenderPass renderPass, VkFramebuffer frameBu
 	Q_strncpyz( vk_current_render_pass_label, label, sizeof( vk_current_render_pass_label ) );
 	vk_current_render_pass = renderPass;
 	if ( vk.cmd->timestamp_query_valid ) {
-		vk_write_timestamp( va( "%s begin", label ), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT );
+		vk_write_timestamp( va( "%s begin", label ), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT );
 	}
 	vk_begin_debug_label( vk.cmd->command_buffer, label, 0.25f, 0.55f, 0.95f, 1.0f );
 	qvkCmdBeginRenderPass( vk.cmd->command_buffer, &render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE );
@@ -11353,6 +12005,7 @@ static qboolean vk_depth_fade_requested( void )
 	 * and the waterline silently smears. FBO_CopyLiquidDepth decouples the same
 	 * copy from r_depthFade on the OpenGL-lineage backend. */
 	return ( ( r_depthFade && r_depthFade->integer ) || R_CelShadingWorldActive() ||
+		( r_fbo->integer && r_ssao && r_ssao->integer ) ||
 		( r_globalFog && r_globalFog->integer ) ||
 		( r_underwater && r_underwater->integer ) ||
 		( r_fbo->integer && r_liquid && r_liquid->integer ) ) ? qtrue : qfalse;
@@ -11541,7 +12194,104 @@ qboolean vk_csm_shadow_atlas_ready( void )
 	return ( vk_csm_shadow_atlas_available() && vk.csm_shadow_rendered ) ? qtrue : qfalse;
 }
 
-qboolean vk_begin_csm_shadow_render_pass( void )
+qboolean vk_csm_world_available( void )
+{
+	return vk.framebuffers.csm_world != VK_NULL_HANDLE;
+}
+
+// Transfer depth only. Layout transitions still cover both aspects of D24S8.
+static void vk_copy_csm_world( void )
+{
+	VkImageMemoryBarrier barriers[2] = { 0 };
+	VkImageCopy copies[CSM_MAX_CASCADES] = { 0 };
+	uint32_t count = 0;
+	const int size = (int)vk.csm_shadow_cascade_size;
+	const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+		VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	const VkAccessFlags accesses = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+		VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+	int i;
+
+	// One transfer and one barrier pair for all changed tiles. Vulkan's
+	// projection reverses clip Y within each tile (get_mvp_transform).
+	for ( i = 0; i < (int)vk.csm_shadow_cascade_count; ++i ) {
+		int x, y, w, h;
+		VkImageCopy *region;
+		if ( !RB_CSMRestoreRegion( i, size, &x, &y, &w, &h ) ) {
+			continue;
+		}
+		// Coalesce contiguous full-height regions, including the full
+		// reference copy and initial atlas population.
+		if ( count && !y && h == size && copies[count-1].extent.height == (uint32_t)size &&
+			copies[count-1].srcOffset.x + (int)copies[count-1].extent.width == i * size + x ) {
+			copies[count-1].extent.width += w;
+			continue;
+		}
+		region = &copies[count++];
+		region->srcSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+		region->srcSubresource.layerCount = 1;
+		region->dstSubresource = region->srcSubresource;
+		region->srcOffset.x = i * size + x;
+		region->srcOffset.y = size - y - h;
+		region->dstOffset = region->srcOffset;
+		region->extent.width = w;
+		region->extent.height = h;
+		region->extent.depth = 1;
+	}
+	if ( !count ) {
+		return;
+	}
+
+	for ( i = 0; i < 2; ++i ) {
+		VkImageMemoryBarrier *b = &barriers[i];
+		b->sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		b->srcAccessMask = accesses;
+		b->dstAccessMask = i ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT;
+		b->oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		b->newLayout = i ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		b->image = i ? vk.csm_shadow_image : vk.csm_world_image;
+		b->srcQueueFamilyIndex = b->dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b->subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+		if ( glConfig.stencilBits > 0 ) {
+			b->subresourceRange.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+		}
+		b->subresourceRange.levelCount = b->subresourceRange.layerCount = 1;
+	}
+	qvkCmdPipelineBarrier( vk.cmd->command_buffer, stages, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		0, 0, NULL, 0, NULL, 2, barriers );
+	qvkCmdCopyImage( vk.cmd->command_buffer, vk.csm_world_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		vk.csm_shadow_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, copies );
+	for ( i = 0; i < 2; ++i ) {
+		barriers[i].srcAccessMask = barriers[i].dstAccessMask;
+		barriers[i].dstAccessMask = accesses;
+		barriers[i].oldLayout = barriers[i].newLayout;
+		barriers[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	}
+	qvkCmdPipelineBarrier( vk.cmd->command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, stages,
+		0, 0, NULL, 0, NULL, 2, barriers );
+}
+
+void vk_clear_csm_tile( int index )
+{
+	VkClearAttachment depth = { 0 };
+	VkClearRect rect = { 0 };
+	depth.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+	depth.clearValue.depthStencil.depth = 1.0f;
+	rect.rect.offset.x = index * vk.csm_shadow_cascade_size;
+	rect.rect.extent.width = rect.rect.extent.height = vk.csm_shadow_cascade_size;
+	rect.layerCount = 1;
+	qvkCmdClearAttachments( vk.cmd->command_buffer, 1, &depth, 1, &rect );
+}
+
+void vk_load_csm_world( void )
+{
+	vk_end_render_pass();
+	vk_copy_csm_world();
+	vk_begin_render_pass( vk.render_pass.dlight_shadow, vk.framebuffers.csm_shadow, qfalse,
+		vk.renderWidth, vk.renderHeight );
+}
+
+qboolean vk_begin_csm_shadow_render_pass( qboolean updateWorld, qboolean useWorld )
 {
 	vk.csm_shadow_rendered = qfalse;
 
@@ -11558,7 +12308,13 @@ qboolean vk_begin_csm_shadow_render_pass( void )
 	vk.renderHeight = vk.csm_shadow_atlas_height;
 	vk.renderScaleX = 1.0f;
 	vk.renderScaleY = 1.0f;
-	vk_begin_render_pass( vk.render_pass.dlight_shadow, vk.framebuffers.csm_shadow, qfalse,
+	// Baked sunlight starts from a cleared depth atlas. Never restore the
+	// unused world image in this path, even if its framebuffer exists.
+	if ( useWorld && !updateWorld && vk_csm_world_available() ) {
+		vk_copy_csm_world();
+	}
+	vk_begin_render_pass( vk.render_pass.dlight_shadow,
+		updateWorld ? vk.framebuffers.csm_world : vk.framebuffers.csm_shadow, qfalse,
 		vk.renderWidth, vk.renderHeight );
 
 	return qtrue;
@@ -11825,6 +12581,19 @@ static qboolean vk_find_screenmap_drawsurfs( void )
 
 static void vk_reset_frame_resource_arena( vk_tess_t *frame )
 {
+	int i;
+	for ( i = 0; i < 8; ++i ) {
+		frame->attr_buffer[i] = frame->vertex_buffer;
+	}
+	frame->iqm_index_bytes = frame->iqm_uv_bytes = frame->iqm_new_bytes = 0;
+	frame->compact_caster_batches = frame->compact_caster_iqm = frame->compact_caster_saved = 0;
+	frame->vertex_new_bytes = 0;
+	Com_Memset( frame->pass_bytes, 0, sizeof( frame->pass_bytes ) );
+	if ( vertex_cache.mapped ) {
+		if ( vertex_cache.audit[frame - vk.tess].tail && ( !r_speeds || r_speeds->integer != 7 ) )
+			tr_vertex_audit_clear( &vertex_cache.audit[frame - vk.tess] );
+		tr_vertex_cache_begin( &vertex_cache.slot[frame - vk.tess] );
+	}
 	frame->uniform_read_offset = 0;
 	frame->vertex_buffer_offset = 0;
 	Com_Memset( frame->buf_offset, 0, sizeof( frame->buf_offset ) );
@@ -11852,10 +12621,27 @@ static void vk_reset_frame_resource_arena( vk_tess_t *frame )
 }
 
 
+// A headless replay never acquires an image, so vk_present_frame does
+// not advance the CPU slot. Opt in to the normal slot count to measure
+// CPU/GPU overlap separately from the cost of the presentation engine.
+static void vk_prepare_offscreen_benchmark( void )
+{
+	const qboolean rotate = !vk.cmd->swapchain_image_acquired && vk.fboActive &&
+		ri.Cvar_VariableIntegerValue( "com_headless" ) == 2 &&
+		ri.Cvar_VariableIntegerValue( "r_headlessBenchmark" ) == 3;
+	// When going back to one slot, its own fence may predate the other
+	// slot's latest submit. Drain that one transition before reuse.
+	if ( vk.rotate_offscreen && !rotate ) {
+		vk_queue_wait_idle();
+	}
+	vk.rotate_offscreen = rotate;
+}
+
 void vk_begin_frame( void )
 {
 	VkCommandBufferBeginInfo begin_info;
 	VkResult res;
+	int64_t start, fence_us = 0;
 
 	if ( vk.frame_count++ ) // might happen during stereo rendering
 		return;
@@ -11868,7 +12654,9 @@ void vk_begin_frame( void )
 
 	if ( vk.cmd->waitForFence ) {
 		vk.cmd->waitForFence = qfalse;
+		start = vk_profile_time();
 		res = qvkWaitForFences( vk.device, 1, &vk.cmd->rendering_finished_fence, VK_FALSE, 1e10 );
+		fence_us = vk_profile_time() - start;
 		if ( res != VK_SUCCESS ) {
 			ri.Error( ERR_FATAL, "vkWaitForFences returned %s", vk_result_string( res ) );
 		}
@@ -11877,8 +12665,11 @@ void vk_begin_frame( void )
 		vk_reset_command_pool_for_reuse( vk.cmd->command_pool, qfalse );
 	}
 
+	vk.cmd->fence_usec = fence_us;
+	vk.cmd->acquire_usec = vk.cmd->submit_usec = vk.cmd->present_usec = 0;
 	if ( !ri.CL_IsMinimized() && !vk.cmd->swapchain_image_acquired ) {
 		qboolean retry = qfalse;
+		start = vk_profile_time();
 _retry:
 		res = qvkAcquireNextImageKHR( vk.device, vk.swapchain, 1 * 1000000000ULL, vk.cmd->image_acquired, VK_NULL_HANDLE, &vk.cmd->swapchain_image_index );
 		// when running via RDP: "Application has already acquired the maximum number of images (0x2)"
@@ -11894,7 +12685,10 @@ _retry:
 			}
 		}
 		vk.cmd->swapchain_image_acquired = qtrue;
+		vk.cmd->acquire_usec = vk_profile_time() - start;
 	}
+
+	vk_prepare_offscreen_benchmark();
 
 	begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	begin_info.pNext = NULL;
@@ -11902,17 +12696,33 @@ _retry:
 	begin_info.pInheritanceInfo = NULL;
 
 	VK_CHECK( qvkBeginCommandBuffer( vk.cmd->command_buffer, &begin_info ) );
+	if ( vk.rotate_offscreen ) {
+		// Slots own independent uploads. Offscreen targets, including the
+		// shadow atlases, are shared. Order all prior accesses before reuse.
+		VkMemoryBarrier shared = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+		shared.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+		shared.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		qvkCmdPipelineBarrier( vk.cmd->command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+			VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &shared, 0, NULL, 0, NULL );
+	}
+	if ( vk.cmd->geometry_source ) {
+		VK_CHECK( qvkBeginCommandBuffer( vk.cmd->geometry_commands, &begin_info ) );
+	}
 	vk_begin_debug_label( vk.cmd->command_buffer, "frame", 0.1f, 0.8f, 0.35f, 1.0f );
 	if ( r_speeds && r_speeds->integer == 7 ) {
-		vk_reset_frame_timestamps( vk.cmd );
-		vk_write_timestamp( "frame begin", VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT );
+		VkCommandBuffer first = vk.cmd->geometry_source ? vk.cmd->geometry_commands : vk.cmd->command_buffer;
+		vk_reset_frame_timestamps( vk.cmd, first );
+		vk_write_timestamp_to( first, "frame begin", VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT );
+		if ( vk.cmd->geometry_source && vk.cmd->timestamp_query_valid ) {
+			// Reserve the next query in execution order. The copy size is only
+			// known after recording all draws, so its timestamp is written later.
+			Q_strncpyz( vk.cmd->timestamp_query_names[1], "geometry upload", sizeof( vk.cmd->timestamp_query_names[1] ) );
+			vk.cmd->timestamp_query_count++;
+		}
 	}
 #ifdef USE_VBO
 	VBO_ResetRecordStats();
 #endif
-
-	// Ensure visibility of geometry buffers writes.
-	//record_buffer_memory_barrier( vk.cmd->command_buffer, vk.cmd->vertex_buffer, vk.geometry_buffer_size, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT );
 
 #if 0
 	// add explicit layout transition dependency
@@ -11958,6 +12768,9 @@ static void vk_resize_geometry_buffer( void )
 	vk.cmd->timestamp_query_valid = qfalse;
 
 	VK_CHECK( qvkEndCommandBuffer( vk.cmd->command_buffer ) );
+	if ( vk.cmd->geometry_source ) {
+		VK_CHECK( qvkEndCommandBuffer( vk.cmd->geometry_commands ) );
+	}
 
 	vk_reset_command_pool_for_reuse( vk.cmd->command_pool, qfalse );
 
@@ -11975,6 +12788,76 @@ static void vk_resize_geometry_buffer( void )
 }
 
 
+// Upload only the append-only suffix before draws. vkCmdUpdateBuffer copies
+// up to 64 KiB per command and requires four-byte aligned ranges.
+static void vk_upload_iqm_cache( vk_tess_t *cmd )
+{
+	uint32_t at = iqm_stream.uploaded;
+	if ( at == iqm_stream.used ) {
+		return;
+	}
+	cmd->iqm_new_bytes = iqm_stream.used - at;
+	while ( at < iqm_stream.used ) {
+		const uint32_t bytes = MIN( iqm_stream.used - at, 65536u );
+		qvkCmdUpdateBuffer( cmd->geometry_commands, iqm_stream.buffer, at, bytes, iqm_stream.mirror + at );
+		at += bytes;
+	}
+	record_buffer_memory_barrier( cmd->geometry_commands, iqm_stream.buffer, cmd->iqm_new_bytes, iqm_stream.uploaded,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+		VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT );
+}
+
+// The slot fence has retired earlier readers. Copy at most two contiguous
+// ranges, regardless of how many draws reference them.
+static void vk_upload_vertex_cache( vk_tess_t *cmd )
+{
+	const uint32_t slot = (uint32_t)( cmd - vk.tess );
+	const tr_vertex_cache_t *cache = &vertex_cache.slot[slot];
+	const uint32_t base = slot * vertex_cache.slotBytes;
+	const uint32_t added = cache->used - cache->uploaded;
+	VkBufferCopy regions[2];
+	uint32_t count = 0;
+	if ( added ) {
+		regions[count].srcOffset = regions[count].dstOffset = base + cache->uploaded;
+		regions[count++].size = added;
+	}
+	if ( cache->transient ) {
+		regions[count].srcOffset = regions[count].dstOffset = base + vertex_cache.slotBytes - cache->transient;
+		regions[count++].size = cache->transient;
+	}
+	if ( count ) {
+		cmd->vertex_new_bytes = added + cache->transient;
+		qvkCmdCopyBuffer( cmd->geometry_commands, vertex_cache.source, vertex_cache.device, count, regions );
+		record_buffer_memory_barrier( cmd->geometry_commands, vertex_cache.device, vertex_cache.slotBytes, base,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+			VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT );
+	}
+}
+
+// Submission makes coherent host writes visible to the transfer. Copy only
+// the used prefix, then make it visible to all readers in the drawing buffer.
+static void vk_finish_geometry_upload( vk_tess_t *cmd )
+{
+	VkBufferCopy region = { 0, 0, PAD( cmd->vertex_buffer_offset, 4 ) };
+	vk_upload_iqm_cache( cmd );
+	if ( vertex_cache.mapped ) {
+		vk_upload_vertex_cache( cmd );
+	}
+	if ( region.size ) {
+		qvkCmdCopyBuffer( cmd->geometry_commands, cmd->geometry_source, cmd->vertex_buffer, 1, &region );
+		record_buffer_memory_barrier( cmd->geometry_commands, cmd->vertex_buffer, region.size, 0,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+			VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+			VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_INDEX_READ_BIT |
+			VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT );
+	}
+	if ( cmd->timestamp_query_valid ) {
+		qvkCmdWriteTimestamp( cmd->geometry_commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+			cmd->timestamp_query_pool, 1 );
+	}
+	VK_CHECK( qvkEndCommandBuffer( cmd->geometry_commands ) );
+}
+
 void vk_end_frame( void )
 {
 #ifdef USE_UPLOAD_QUEUE
@@ -11984,6 +12867,8 @@ void vk_end_frame( void )
 	const VkPipelineStageFlags wait_dst_stage_mask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 #endif
 	VkSubmitInfo submit_info;
+	VkCommandBuffer commands[2];
+	int64_t start;
 
 	if ( vk.frame_count == 0 )
 		return;
@@ -11992,6 +12877,8 @@ void vk_end_frame( void )
 
 	if ( vk.geometry_buffer_size_new )
 	{
+		// This command buffer is discarded, including any pending depth writes.
+		RB_InvalidateCSMWorld();
 		vk_resize_geometry_buffer();
 		// issue: one frame may be lost during video recording
 		// solution: re-record all commands again? (might be complicated though)
@@ -12058,8 +12945,13 @@ void vk_end_frame( void )
 
 	submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	submit_info.pNext = NULL;
-	submit_info.commandBufferCount = 1;
-	submit_info.pCommandBuffers = &vk.cmd->command_buffer;
+	submit_info.commandBufferCount = 0;
+	if ( vk.cmd->geometry_source ) {
+		vk_finish_geometry_upload( vk.cmd );
+		commands[submit_info.commandBufferCount++] = vk.cmd->geometry_commands;
+	}
+	commands[submit_info.commandBufferCount++] = vk.cmd->command_buffer;
+	submit_info.pCommandBuffers = commands;
 	// Window state can change after acquire. Wait and signal for the image
 	// actually owned by this frame so presentation consumes the same signal.
 	if ( vk.cmd->swapchain_image_acquired ) {
@@ -12111,8 +13003,21 @@ void vk_end_frame( void )
 		submit_info.pSignalSemaphores = NULL;
 	}
 
+	start = vk_profile_time();
 	VK_CHECK( qvkQueueSubmit( vk.queue, 1, &submit_info, vk.cmd->rendering_finished_fence ) );
+	// An abandoned recording must not make new ranges visible to a later frame.
+	iqm_stream.uploaded = iqm_stream.used;
+	if ( vertex_cache.mapped ) {
+		tr_vertex_cache_t *cache = &vertex_cache.slot[vk.cmd - vk.tess];
+		cache->uploaded = cache->used;
+	}
+	vk.cmd->submit_usec = vk_profile_time() - start;
 	vk.cmd->waitForFence = qtrue;
+	if ( vk.rotate_offscreen && !vk.cmd->swapchain_image_acquired ) {
+		// Only advance after submission. Keep vk.cmd for any readback
+		// after this function, until vk_begin_frame picks up the next slot.
+		vk.cmd_index = ( vk.cmd_index + 1 ) % NUM_COMMAND_BUFFERS;
+	}
 
 	// presentation may take undefined time to complete, we can't measure it in a reliable way
 	backEnd.pc.msec = R_ProfileMilliseconds() - backEnd.pc.msec;
@@ -12125,6 +13030,7 @@ void vk_present_frame( void )
 {
 	VkPresentInfoKHR present_info;
 	VkResult res;
+	int64_t start;
 
 	if ( !vk.cmd->swapchain_image_acquired ) {
 		return;
@@ -12146,7 +13052,9 @@ void vk_present_frame( void )
 
 	vk.cmd->swapchain_image_acquired = qfalse;
 
+	start = vk_profile_time();
 	res = qvkQueuePresentKHR( vk.queue, &present_info );
+	vk.cmd->present_usec = vk_profile_time() - start;
 	switch ( res ) {
 		case VK_SUCCESS:
 			break;
@@ -13153,6 +14061,101 @@ static void vk_menu_blur_begin_level( uint32_t index )
 
 	vk_begin_render_pass( vk.render_pass.menu_blur, vk.framebuffers.menu_blur[index],
 		qfalse, vk.renderWidth, vk.renderHeight );
+}
+
+
+// Both draws reuse existing attachments. The depth copy belongs to the opaque
+// scene. Menu blur always overwrites its first level before reading it later.
+void vk_draw_ssao( void )
+{
+	const float *p = backEnd.viewParms.projectionMatrix;
+	VkDescriptorSet sets[2];
+	VkPipeline pipelines[2];
+	float constants[8];
+	int pass;
+
+	if ( !r_ssao || !r_ssao->integer || r_ssaoStrength->value <= 0.0f ||
+		!vk.fboActive || vk.frame_count == 0 || !vk.ssao_pipeline || !vk.ssao_resolve_pipeline ||
+		!vk.framebuffers.menu_blur[0] || !vk.menu_blur_descriptor[0] ||
+		!vk_depth_fade_available() || vk.renderPassIndex != RENDER_PASS_MAIN ||
+		( vk_current_render_pass != vk.render_pass.main && vk_current_render_pass != vk.render_pass.main_load ) ||
+		backEnd.projection2D || ( backEnd.refdef.rdflags & ( RDF_NOWORLDMODEL | RDF_HYPERSPACE ) ) ||
+		R_ViewPassIsPortal( &backEnd.viewParms ) || R_ViewPassIsMirror( &backEnd.viewParms ) ||
+		glConfig.stereoEnabled || backEnd.screenshotCubeActive || backEnd.screenshotCubeFrontPending ||
+		// CGame rounds full views down to even dimensions. Vulkan's top-left
+		// origin maps to viewportY = 1 for a 974-row scene in a 975-row target.
+		backEnd.viewParms.viewportX != 0 ||
+		backEnd.viewParms.viewportY != glConfig.vidHeight - backEnd.viewParms.viewportHeight ||
+		( backEnd.viewParms.viewportWidth != glConfig.vidWidth &&
+			backEnd.viewParms.viewportWidth != ( glConfig.vidWidth & ~1 ) ) ||
+		( backEnd.viewParms.viewportHeight != glConfig.vidHeight &&
+			backEnd.viewParms.viewportHeight != ( glConfig.vidHeight & ~1 ) ) ||
+		!p[0] || !p[5] || p[11] != -1.0f || !p[14] ) {
+		return;
+	}
+	if ( !vk_depth_fade_ready() ) {
+		vk_copy_depth_fade();
+		if ( !vk_depth_fade_ready() ) {
+			return;
+		}
+	}
+
+	constants[0] = 1.0f / fabsf( p[0] );
+	constants[1] = 1.0f / fabsf( p[5] );
+	constants[2] = p[14];
+	constants[3] = p[10];
+	constants[4] = r_ssaoRadius->value;
+	constants[5] = r_ssaoStrength->value;
+	constants[6] = (float)backEnd.viewParms.viewportWidth;
+	constants[7] = (float)backEnd.viewParms.viewportHeight;
+	sets[0] = vk.depth_fade_descriptor;
+	sets[1] = vk.menu_blur_descriptor[0];
+	pipelines[0] = vk.ssao_pipeline;
+	pipelines[1] = vk.ssao_resolve_pipeline;
+
+	vk_light_timestamp( "ssao begin" );
+	for ( pass = 0; pass < 2; pass++ ) {
+		vk_end_render_pass();
+		if ( !pass ) {
+			vk_menu_blur_begin_level( 0 );
+		} else {
+			// Preserve scene color, depth and stencil across the interrupted
+			// main pass even when liquid capture and depth resolve are off.
+			VkMemoryBarrier barrier;
+			const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+				VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+			Com_Memset( &barrier, 0, sizeof( barrier ) );
+			barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+			barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+			barrier.dstAccessMask = barrier.srcAccessMask | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+				VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+			qvkCmdPipelineBarrier( vk.cmd->command_buffer, stages, stages, VK_DEPENDENCY_BY_REGION_BIT,
+				1, &barrier, 0, NULL, 0, NULL );
+			vk_begin_main_render_pass_load();
+		}
+		qvkCmdBindPipeline( vk.cmd->command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[pass] );
+		qvkCmdBindDescriptorSets( vk.cmd->command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+			vk.pipeline_layout_post_process, 0, pass + 1, sets, 0, NULL );
+		qvkCmdPushConstants( vk.cmd->command_buffer, vk.pipeline_layout_post_process,
+			VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof( constants ), constants );
+		qvkCmdDraw( vk.cmd->command_buffer, 4, 1, 0, 0 );
+	}
+	vk_light_timestamp( "ssao end" );
+	if ( !vk.ssao_reported ) {
+		vk.ssao_reported = qtrue;
+		ri.Printf( PRINT_ALL, "Vulkan SSAO active: %dx%d scene in %dx%d target, %ux%u half pass\n",
+			backEnd.viewParms.viewportWidth, backEnd.viewParms.viewportHeight,
+			glConfig.vidWidth, glConfig.vidHeight,
+			(unsigned)vk.menu_blur_width[0], (unsigned)vk.menu_blur_height[0] );
+	}
+
+	// Restore 3D drawing after switching to the incompatible overlay layout.
+	vk.cmd->last_pipeline = VK_NULL_HANDLE;
+	vk.cmd->depth_range = DEPTH_RANGE_COUNT;
+	vk.cmd->descriptor_set.start = 0;
+	vk.cmd->descriptor_set.end = MIN( VK_DESC_COUNT, vk.maxBoundDescriptorSets ) - 1;
+	Com_Memset( &vk.cmd->scissor_rect, 0xff, sizeof( vk.cmd->scissor_rect ) );
+	vk_update_mvp( NULL );
 }
 
 

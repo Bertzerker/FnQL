@@ -590,6 +590,87 @@ rescanning surfaces per entity: that can change batch/state lifetime from the
 main draw order and has caused partial or unstable Vulkan world-shadow output
 even when individual model shadows appear aligned.
 
+The Vulkan backend can reuse skinned IQM sections within one draw-surfaces
+command. The cache holds up to 524,288 model-space positions and normals
+(16 MiB) before material deformations and shadow bias. It distinguishes
+entities, sections, frames and interpolation factors. Reset it on every
+view, including portal views. A full bucket or arena falls back to inline
+skinning. Only receivers with undeformed shaders may use the cached section
+bounds to reject a cascade.
+
+On Windows x64, `r_iqmWorkers` temporarily sets the limit on extra CPU
+workers (0–3, default 3). The render thread reserves disjoint spans for
+visible sections and point-light shadow meshes. Workers read immutable pose
+data and write those spans using private scratch space. The render thread
+also drains the queue and joins all workers before submitting shadow passes.
+Draw order and Vulkan command recording stay on the render thread.
+Use `r_iqmWorkers 0` for a serial comparison. CSM can still reuse sections
+computed during rendering when `r_csmFastPath 1` is active.
+
+Vulkan's opaque default-shader shadow batches can use a position-only
+pipeline after applying caster normal bias. Preserve each batch's culling
+mode and the render pass depth convention. Other materials retain their
+normal shader stages.
+
+On discrete GPUs, `r_vkGeometryUpload 1` (default, latched) lets the Vulkan
+renderer copy the used part of the coherent frame buffer to device-local
+memory once per submission. Each slot owns both its upload and draw command
+buffers. One fence covers both. The transfer barrier makes the data visible
+to index, vertex and uniform reads. Allocation limits, already-local mapped
+memory and unsupported devices keep direct reads available. Use
+`r_vkGeometryUpload 0` and restart the client for a direct-read comparison.
+Discrete GPUs with at least 4 GiB start at 32 MiB per slot in upload mode.
+The optional device-local copy is capped at 128 MiB total and one sixteenth
+of the selected heap. Static VBOs retain 32-bit indices. Transient batches
+can use 16-bit indices when all submitted values fit.
+
+With staging active, `r_vkIQMCache 1` (default, latched) reserves up to
+16 MiB of device memory and a matching host mirror for repeated IQM indices
+and original UVs. The cache compares full tessellated streams to resolve
+new batches. With both caches active, up to 16 immutable sections in
+the same order and with matching vertex and index counts can reuse
+the resolved bindings directly. Longer batches retain the byte comparison.
+The cache appends new ranges in the existing transfer command
+buffer and never overwrites a range in flight. Map release and geometry
+buffer rebuilds clear the cache at idle. Allocation failure, capacity limits,
+mixed batches, generated UVs and vertex deformations keep their dynamic paths.
+Positions and normals still update with each pose. Set `r_vkIQMCache 0` and
+restart for a comparison with staging still enabled. The IQM line in
+`r_speeds 7` reports index and UV bytes bound and new bytes uploaded in KiB.
+These are renderer counters, not measurements of physical link traffic.
+
+With staged Vulkan geometry, `r_vkVertexCache 1` (default, latched) keeps
+unchanged vertex attributes in device memory. It applies after the IQM
+index and UV cache. A sampled hash selects candidates, then a full byte
+comparison checks the final attribute stream, including pose, lighting,
+shader deformation and shadow bias. Streams smaller than 1 KiB take the
+normal path. Identical streams can share one range within a frame.
+
+Each command slot owns a 24 MiB device slice and a cached, coherent host
+mirror (48 MiB each across two slots). Attributes seen on eight consecutive
+uses of a slot can occupy the first 12 MiB until map release or buffer
+recreation. Changing data grows from the opposite end after the slot fence.
+The transfer copies the new permanent suffix and the active temporary
+range. Submission commits the suffix. Full slots, allocation failure and
+unsuitable memory types fall back to the existing upload arena. Each
+allocation must fit within 1/64 of its heap.
+
+The `r_speeds 7` vertices line reports bytes reused from prior submissions,
+repeat bindings in this submission, newly copied bytes and permanent
+occupancy in KiB. Geometry MiB includes this cache's transfers and the frame
+arena. The separate IQM line also tracks its own new index and UV uploads.
+Set `r_vkVertexCache 0` and restart to isolate the attribute cache. For
+coverage of collision handling, interrupted submissions, range lifetime
+and 16-bit index packing, compile and run `tests/vk_vertex_cache_tests.c`
+as a standalone C11 executable.
+
+With `r_speeds 7`, read the geometry upload interval alongside the light
+pass and total GPU time. CPU fence, acquire, submit and present durations
+are reported separately. A fence wait can overlap GPU execution. Adding
+both durations would double-count the overlap. Windowless rendering has no
+swapchain presentation and normally reuses a single slot. Only compare
+frame times from runs using the same presentation and buffering mode.
+
 `r_csmDebug 1` emits both the compact `csm shadows` summary and one
 `csm cascade` line per active cascade. The cascade lines are the Round 6
 coordinate evidence: split near/far, atlas tile, renderer-space viewport,

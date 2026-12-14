@@ -31,30 +31,49 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 namespace {
 
 // The UDP download handler authorizes requests against sv_referencedPakNames.
-// Keep that list and the checksums advertised to joining clients in lockstep.
-void SV_SetDownloadReferences( const char *names, const char *checksums ) {
+// Keep that list, checksums, and build timestamps advertised to joining clients in lockstep.
+void SV_SetDownloadReferences( const char *names, const char *checksums, const char *timestamps ) {
 	const char *filter = Cvar_VariableString( "sv_downloadPakNames" );
 	if ( !*filter ) {
 		Cvar_Set( "sv_referencedPakNames", names );
 		Cvar_Set( "sv_referencedPaks", checksums );
+		if ( timestamps && *timestamps ) {
+			const int freespace = SV_RemainingGameState();
+			qboolean infoTruncated = qfalse;
+			const int infolen = static_cast<int>( strlen( Cvar_InfoString_Big( CVAR_SYSTEMINFO, &infoTruncated ) ) );
+			const int timesLen = static_cast<int>( strlen( timestamps ) ) + 24;
+			if ( !infoTruncated && timesLen <= freespace && infolen + timesLen < BIG_INFO_STRING ) {
+				Cvar_Set( "sv_referencedPakTimes", timestamps );
+			} else {
+				Cvar_Set( "sv_referencedPakTimes", "" );
+			}
+		} else {
+			Cvar_Set( "sv_referencedPakTimes", "" );
+		}
 		return;
 	}
 
-	std::istringstream configured( filter ), packages( names ), sums( checksums );
+	std::istringstream configured( filter ), packages( names ), sums( checksums ), times( timestamps ? timestamps : "" );
 	std::unordered_set<std::string> allowed;
-	std::string name, checksum, selectedNames, selectedSums;
+	std::string name, checksum, timestamp, selectedNames, selectedSums, selectedTimes;
 	while ( configured >> name ) allowed.insert( name );
 	while ( packages >> name && sums >> checksum ) {
+		if ( !( times >> timestamp ) ) {
+			timestamp = "00000000";
+		}
 		if ( !allowed.count( name ) ) continue;
 		if ( !selectedNames.empty() ) {
 			selectedNames += ' ';
 			selectedSums += ' ';
+			selectedTimes += ' ';
 		}
 		selectedNames += name;
 		selectedSums += checksum;
+		selectedTimes += timestamp;
 	}
 	Cvar_Set( "sv_referencedPakNames", selectedNames.c_str() );
 	Cvar_Set( "sv_referencedPaks", selectedSums.c_str() );
+	Cvar_Set( "sv_referencedPakTimes", selectedTimes.c_str() );
 }
 
 struct QLCvarConfigstringChannel {
@@ -760,7 +779,7 @@ void SV_SpawnServer( const char *mapname, qboolean killBots ) {
 		// rebuild referenced paks list
 		p = FS_ReferencedPakNames();
 	}
-	SV_SetDownloadReferences( p, FS_ReferencedPakChecksums() );
+	SV_SetDownloadReferences( p, FS_ReferencedPakChecksums(), FS_ReferencedPakTimestamps() );
 
 	Cvar_Set( "sv_paks", "" );
 	Cvar_Set( "sv_pakNames", "" ); // not used on client-side
@@ -837,6 +856,10 @@ void SV_SpawnServer( const char *mapname, qboolean killBots ) {
 
 	// suppress hitch warning
 	Com_FrameInit();
+
+	if ( Cvar_VariableIntegerValue( "sv_checkPaksOnStart" ) ) {
+		SV_PakSync_StartCheck( qfalse );
+	}
 }
 
 
@@ -954,6 +977,7 @@ void SV_Init( void )
 	Cvar_Get( "sv_pakNames", "", CVAR_SYSTEMINFO | CVAR_ROM );
 	Cvar_Get( "sv_referencedPaks", "", CVAR_SYSTEMINFO | CVAR_ROM );
 	sv_referencedPakNames = Cvar_Get( "sv_referencedPakNames", "", CVAR_SYSTEMINFO | CVAR_ROM );
+	Cvar_Get( "sv_referencedPakTimes", "", CVAR_SYSTEMINFO | CVAR_ROM );
 	// FnQL extension (docs/fnql/GAME_MODULES.md): which loaded paks carry an
 	// FnQL-game client package this pure server accepts.  Empty, and so absent
 	// from systeminfo, unless such a pak is loaded.
@@ -1002,7 +1026,16 @@ void SV_Init( void )
 	Cvar_SetDescription( Cvar_Get( "sv_downloadPakNames", "", CVAR_LATCH ),
 		"Limit download references to these space-separated game/package names (without extensions). Empty uses standard references." );
 	Cvar_SetDescription( sv_allowDownload, "Toggle the ability for clients to download files maps etc. from server." );
-	Cvar_Get ("sv_dlURL", "", CVAR_SERVERINFO | CVAR_ARCHIVE);
+	Cvar_SetDescription( Cvar_Get ("sv_dlURL", "", CVAR_SERVERINFO | CVAR_ARCHIVE),
+		"Primary HTTP/HTTPS/Google Drive/GitHub download mirror URL (or space-separated list) advertised to clients." );
+	Cvar_SetDescription( Cvar_Get( "sv_dlMirrors", "", CVAR_SYSTEMINFO | CVAR_ARCHIVE ),
+		"Space/comma-separated list of public HTTPS mirrors, Google Drive links/folders, or GitHub repos for client pak downloads." );
+	Cvar_SetDescription( Cvar_Get( "sv_dlManifest", "", CVAR_SYSTEMINFO | CVAR_ARCHIVE ),
+		"Optional URL to fnql-manifest.json used by server and clients to detect outdated paks and locate mirrors." );
+	Cvar_SetDescription( Cvar_Get( "sv_checkPaksOnStart", "1", CVAR_ARCHIVE ),
+		"Check server paks against configured remote manifest on map start." );
+	Cvar_SetDescription( Cvar_Get( "sv_pakSyncStatus", "unchecked", CVAR_ROM ),
+		"Summary of server pak synchronization against remote mirrors/clients." );
 
 	// moved to Com_Init()
 	//sv_master[0] = Cvar_Get( "sv_master1", MASTER_SERVER_NAME, CVAR_INIT | CVAR_ARCHIVE_ND );
@@ -1154,6 +1187,7 @@ void SV_Shutdown( const char *finalmsg ) {
 	}
 
 	SV_RemoveOperatorCommands();
+	SV_PakSync_Shutdown();
 	SV_MasterShutdown();
 	SV_FlushAllSteamStats();
 	SV_SteamGameServerStop();
@@ -1206,6 +1240,8 @@ void SV_Shutdown( const char *finalmsg ) {
 	// clean some server cvars
 	Cvar_Set( "sv_referencedPaks", "" );
 	Cvar_Set( "sv_referencedPakNames", "" );
+	Cvar_Set( "sv_referencedPakTimes", "" );
+	Cvar_Set( "sv_pakSyncStatus", "unchecked" );
 	Cvar_Set( "sv_referencedSteamworks", "" );
 	Cvar_Set( "sv_mapChecksum", "" );
 	Cvar_Set( "sv_serverid", "0" );

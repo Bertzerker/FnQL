@@ -162,6 +162,7 @@ SET(SERVER_SRCS
 	code/server/sv_lockstep.cpp
 	code/server/sv_main.cpp
 	code/server/sv_net_chan.cpp
+	code/server/sv_paksync.cpp
 	code/server/sv_platform.cpp
 	code/server/sv_factory.cpp
 	code/server/sv_snapshot.cpp
@@ -465,6 +466,16 @@ target_include_directories(fnql_png_loader_tests PRIVATE
 	code/qcommon
 	code/renderercommon)
 add_test(NAME fnql_png_loader COMMAND fnql_png_loader_tests)
+
+ADD_EXECUTABLE(fnql_svg_vector_tests
+	tests/svg_vector_tests.c
+	code/renderercommon/tr_svg.c
+	code/renderercommon/tr_vector_font.c
+	code/qcommon/puff.c)
+target_include_directories(fnql_svg_vector_tests PRIVATE
+	code/renderercommon
+	code/qcommon)
+add_test(NAME fnql_svg_vector COMMAND fnql_svg_vector_tests)
 
 ADD_EXECUTABLE(fnql_window_placement_tests tests/window_placement_tests.cpp)
 target_compile_features(fnql_window_placement_tests PRIVATE cxx_std_17)

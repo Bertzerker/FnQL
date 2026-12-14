@@ -408,6 +408,8 @@ static void R_AddWorldSurface( msurface_t *surf, int dlightBits ) {
 =============================================================
 */
 #ifdef USE_PMLIGHT
+#include "../renderercommon/tr_light_receivers.h"
+
 static void R_AddLitSurface( msurface_t *surf, const dlight_t *light )
 {
 	// since we're not worried about offscreen lights casting into the frustum (ATM !!!)
@@ -434,6 +436,12 @@ static void R_AddLitSurface( msurface_t *surf, const dlight_t *light )
 
 	if ( R_LightCullSurface( surf->data, light ) ) {
 		tr.pc.c_lit_culls++;
+		return;
+	}
+	if ( !surf->shader->numDeforms && !surf->shader->remappedShader && !r_nocull->integer &&
+		R_OutsideReceiverRange( surf->data, light ) ) {
+		tr.pc.c_lit_culls++;
+		tr.pc.c_lit_range_culls++;
 		return;
 	}
 

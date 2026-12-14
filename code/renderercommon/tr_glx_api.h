@@ -25,6 +25,7 @@ void GLX_Renderer_BeginBackendTimer( void );
 void GLX_Renderer_EndBackendTimer( void );
 void GLX_Renderer_BeginGpuPassTimer( int pass );
 void GLX_Renderer_EndGpuPassTimer( int pass );
+void GLX_Renderer_SetSunInterior( qboolean interior );
 void GLX_Renderer_FrameComplete( void );
 void GLX_Renderer_PrintCaps_f( void );
 void GLX_Renderer_PrintInfo_f( void );
@@ -107,6 +108,8 @@ qboolean GLX_Renderer_StreamDrawAllowsMaterial( int flags, unsigned int stateBit
 	int rgbWaveFunc, int alphaWaveFunc,
 	unsigned int texModWaveFuncs0, unsigned int texModWaveFuncs1,
 	int fogAdjust, int materialCombine, qboolean fogPass );
+qboolean GLX_Renderer_BeginAsyncFrame( qboolean allow );
+qboolean GLX_Renderer_IQMRanges( glxIQMRanges_t *ranges );
 qboolean GLX_Renderer_StreamReserve( int bytes, int alignment, glxStreamReservation_t *reservation );
 qboolean GLX_Renderer_StreamUploadAt( glxStreamReservation_t *reservation, int relativeOffset,
 	const void *data, int bytes );

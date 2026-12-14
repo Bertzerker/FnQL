@@ -4985,7 +4985,15 @@ static qboolean vk_rt_append_sprite_entity_geometry( rtxRtCpuGeometry_t *geometr
 	}
 	radius *= vk_rt_effect_radius_scale();
 
-	shader = ent->e.customShader ? R_GetShaderByHandle( ent->e.customShader ) : tr.defaultShader;
+	shader = ( ent->hasVectorUV && ent->vectorShader )
+		? ent->vectorShader
+		: ( ent->e.customShader ? R_GetShaderByHandle( ent->e.customShader ) : tr.defaultShader );
+	if ( ent->hasVectorUV ) {
+		texCoords[0][0] = ent->vectorUV[0]; texCoords[0][1] = ent->vectorUV[1];
+		texCoords[1][0] = ent->vectorUV[2]; texCoords[1][1] = ent->vectorUV[1];
+		texCoords[2][0] = ent->vectorUV[2]; texCoords[2][1] = ent->vectorUV[3];
+		texCoords[3][0] = ent->vectorUV[0]; texCoords[3][1] = ent->vectorUV[3];
+	}
 	if ( !vk_rt_cpu_geometry_find_or_add_material( geometry, shader, &materialIndex ) ) {
 		return qfalse;
 	}

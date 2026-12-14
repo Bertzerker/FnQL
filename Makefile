@@ -1076,7 +1076,10 @@ Q3RENDXOBJ = \
   $(B)/rendx/tr_shadows.o \
   $(B)/rendx/tr_sky.o \
   $(B)/rendx/tr_surface.o \
+  $(B)/rendx/tr_svg.o \
   $(B)/rendx/tr_vbo.o \
+  $(B)/rendx/tr_vector.o \
+  $(B)/rendx/tr_vector_font.o \
   $(B)/rendx/tr_world.o \
   $(B)/rendx/glx_caps.o \
   $(B)/rendx/glx_debug.o \
@@ -1127,6 +1130,9 @@ Q3RENDVOBJ = \
   $(B)/rendv/tr_shadows.o \
   $(B)/rendv/tr_sky.o \
   $(B)/rendv/tr_surface.o \
+  $(B)/rendv/tr_svg.o \
+  $(B)/rendv/tr_vector.o \
+  $(B)/rendv/tr_vector_font.o \
   $(B)/rendv/tr_world.o \
   $(B)/rendv/vk.o \
   $(B)/rendv/vk_flares.o \
@@ -1252,6 +1258,7 @@ Q3OBJ = \
   $(B)/client/cmd.o \
   $(B)/client/common.o \
   $(B)/client/cvar.o \
+  $(B)/client/dl_sources.o \
   $(B)/client/files.o \
   $(B)/client/history.o \
   $(B)/client/keys.o \
@@ -1285,6 +1292,7 @@ Q3OBJ = \
   $(B)/client/sv_lockstep.o \
   $(B)/client/sv_main.o \
   $(B)/client/sv_net_chan.o \
+  $(B)/client/sv_paksync.o \
   $(B)/client/sv_platform.o \
   $(B)/client/sv_factory.o \
   $(B)/client/sv_snapshot.o \
@@ -1501,6 +1509,7 @@ Q3DOBJ = \
   $(B)/ded/sv_lockstep.o \
   $(B)/ded/sv_main.o \
   $(B)/ded/sv_net_chan.o \
+  $(B)/ded/sv_paksync.o \
   $(B)/ded/sv_platform.o \
   $(B)/ded/sv_factory.o \
   $(B)/ded/sv_snapshot.o \
@@ -1517,6 +1526,7 @@ Q3DOBJ = \
   $(B)/ded/cmd.o \
   $(B)/ded/common.o \
   $(B)/ded/cvar.o \
+  $(B)/ded/dl_sources.o \
   $(B)/ded/files.o \
   $(B)/ded/history.o \
   $(B)/ded/keys.o \

@@ -22,6 +22,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // tr_main.c -- main control flow for each frame
 
 #include "tr_local.h"
+#include "../renderercommon/tr_csm_world.h"
 
 #include <string.h> // memcpy
 
@@ -731,6 +732,7 @@ static void R_CSMPlanCascade( int cascadeIndex, float splitNear, float splitFar,
 	const vec3_t lightAxis[3], int resolution )
 {
 	csmCascadePlan_t *cascade = &tr.csm.cascades[cascadeIndex];
+	const qboolean fixedWorld = r_csmWorldCache->integer == 2;
 	const int cellTexels = MAX( 1, resolution / 16 );
 	vec3_t lightCenter;
 	float halfExtent, depthHalfExtent, cell;
@@ -766,6 +768,12 @@ static void R_CSMPlanCascade( int cascadeIndex, float splitNear, float splitFar,
 		if ( radius > 0.0f ) {
 			lightCenter[0] = DotProduct( center, lightAxis[0] );
 			depthHalfExtent = radius + 128.0f;
+			// Keep the near splits detailed. The outer tile covers the entire BSP
+			// independently of the eye. Both caster passes use exactly this plan.
+			if ( fixedWorld && cascadeIndex == tr.csm.cascadeCount - 1 ) {
+				R_CSMFitWorld( world->bounds, lightAxis, resolution, lightCenter,
+					&halfExtent, &cascade->texelSize );
+			}
 		}
 	}
 
@@ -1287,6 +1295,11 @@ qboolean R_DlightShadowAtlasLayout( int maxLights, int requestedFaceSize, int ma
 			columns = totalFaces;
 		}
 		rows = ( totalFaces + columns - 1 ) / columns;
+#ifdef RENDERER_GLX
+		// Trim unused columns without losing a tile or adding a row. At 4
+		// lights and 512 px this saves 8 MiB of depth texture on an 8K limit.
+		columns = ( totalFaces + rows - 1 ) / rows;
+#endif
 		width = columns * faceSize;
 		height = rows * faceSize;
 
@@ -2224,7 +2237,7 @@ static void R_PlanDlightShadows( void )
 
 	R_ShadowManagerPlanPointAtlas( maxLights,
 		r_dlightShadowResolution ? r_dlightShadowResolution->integer : 256,
-		glConfig.maxTextureSize );
+		POINT_SHADOW_TEXTURE_LIMIT );
 
 	for ( i = 0; i < tr.viewParms.num_dlights; i++ ) {
 		int receivers;
@@ -2651,6 +2664,33 @@ static void R_AddEntitySurfaces( void ) {
 				continue;
 			}
 			shader = R_GetShaderByHandle( ent->e.customShader );
+			if ( ent->e.reType == RT_SPRITE && shader && ent->e.radius > 0.0f ) {
+				vec3_t delta;
+				float viewDist, projX, projY;
+				shader_t *vecShader = NULL;
+				float vs1 = 0.0f, vt1 = 0.0f, vs2 = 1.0f, vt2 = 1.0f;
+				int rasterSize = 0;
+
+				VectorSubtract( ent->e.origin, tr.viewParms.or.origin, delta );
+				viewDist = DotProduct( delta, tr.viewParms.or.axis[0] );
+				projX = fabsf( tr.viewParms.projectionMatrix[0] );
+				projY = fabsf( tr.viewParms.projectionMatrix[5] );
+				if ( R_VectorResolveSprite( shader, ent->e.radius, viewDist,
+						( tr.viewParms.projectionMatrix[15] != 0.0f ), projX, projY,
+						tr.viewParms.viewportWidth, tr.viewParms.viewportHeight,
+						&vecShader, &vs1, &vt1, &vs2, &vt2, &rasterSize ) ) {
+					shader = vecShader;
+					if ( !ent->hasVectorUV || rasterSize >= ent->vectorSize ) {
+						ent->hasVectorUV = qtrue;
+						ent->vectorUV[0] = vs1;
+						ent->vectorUV[1] = vt1;
+						ent->vectorUV[2] = vs2;
+						ent->vectorUV[3] = vt2;
+						ent->vectorSize = rasterSize;
+						ent->vectorShader = vecShader;
+					}
+				}
+			}
 			R_AddDrawSurf( &entitySurface, shader, R_SpriteFogNum( ent ), 0 );
 			break;
 

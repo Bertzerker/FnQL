@@ -97,11 +97,15 @@ extern const char *(*qcurl_multi_strerror)(CURLMcode);
 qboolean CL_cURL_Init( void );
 void CL_cURL_Shutdown( void );
 void CL_cURL_BeginDownload( const char *localName, const char *remoteURL );
+void CL_cURL_BeginMirrorDownload( const char *localName, const char *remoteName, const char *mirrorList, const char *manifestUrl, int expectedChecksum );
 void CL_cURL_PerformDownload( void );
 void CL_cURL_Cleanup( void );
+void CL_cURL_ResetMirrorCache( void );
+void CL_cURL_StartBackgroundSyncCheck( qboolean downloadOutdated, qboolean verbose );
+void CL_cURL_PollBackgroundSyncCheck( void );
 
 typedef struct download_t {
-	char		URL[MAX_OSPATH];
+	char		URL[2048];
 	char		Name[MAX_OSPATH];
 	char		Ext[8];
 	char		gameDir[MAX_OSPATH];

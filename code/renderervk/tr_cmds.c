@@ -328,6 +328,13 @@ static void R_PerformanceCounters( void ) {
 			backEnd.pc.c_flareAdds, backEnd.pc.c_flareTests, backEnd.pc.c_flareRenders );
 	}
 
+#ifdef USE_PMLIGHT
+	if ( r_speeds->integer == 7 ) {
+		ri.Printf( PRINT_ALL, "shadow receivers: outside %d CSM world %d entity %d\n",
+			tr.pc.c_lit_range_culls, backEnd.pc.c_csmShadowReceiverWorldSurfaces,
+			backEnd.pc.c_csmShadowReceiverEntitySurfaces );
+	}
+#endif
 	if ( ( r_speeds->integer == 4 || shadowDebug || csmDebug || spotShadowDebug ) && tr.shadowManager.planned ) {
 		const shadowManager_t *manager = &tr.shadowManager;
 
@@ -441,6 +448,9 @@ static void R_PerformanceCounters( void ) {
 
 		R_ShadowFilterOffsets( effectiveFilter, &filterInner, &filterOuter );
 
+		ri.Printf( PRINT_ALL, "shadow reuse mask:%i sun:%i/%i point:%i/%i moving:%i bindings:%i\n",
+			r_shadowReuse->integer, backEnd.pc.c_csmRestorePixels, backEnd.pc.c_csmRestoreTotal,
+			backEnd.pc.c_pointFacesReused, backEnd.pc.c_pointFacesTotal, backEnd.pc.c_pointFacesMoving, backEnd.pc.c_shadowBindingHits );
 		ri.Printf( PRINT_ALL,
 			"dlight shadows plan:%i/%i cand:%i atlas:%ix%i/%i fill:%i%% filter:%s taps:%i offsets:%.2f/%.2f render lights:%i faces:%i batches:%i draws:%i surfs:%i cpu:%ims skip disabled:%i linear:%i nosurf:%i invalid:%i overflow:%i budget:%i lowvalue:%i\n",
 			tr.pc.c_dlightShadowPlanned, tr.pc.c_dlightShadowConsidered,
@@ -737,16 +747,28 @@ RE_StretchPic
 void RE_StretchPic( float x, float y, float w, float h,
 					float s1, float t1, float s2, float t2, qhandle_t hShader ) {
 	stretchPicCommand_t	*cmd;
+	shader_t *shader;
+	shader_t *vecShader = NULL;
+	float vs1 = s1, vt1 = t1, vs2 = s2, vt2 = t2;
 
 	if ( !tr.registered ) {
 		return;
+	}
+	shader = R_GetShaderByHandle( hShader );
+	if ( R_VectorResolveStretchPic( shader, w, h, s1, t1, s2, t2,
+			&vecShader, &vs1, &vt1, &vs2, &vt2 ) ) {
+		shader = vecShader;
+		s1 = vs1;
+		t1 = vt1;
+		s2 = vs2;
+		t2 = vt2;
 	}
 	cmd = R_GetCommandBuffer( sizeof( *cmd ) );
 	if ( !cmd ) {
 		return;
 	}
 	cmd->commandId = RC_STRETCH_PIC;
-	cmd->shader = R_GetShaderByHandle( hShader );
+	cmd->shader = shader;
 	cmd->x = x;
 	cmd->y = y;
 	cmd->w = w;

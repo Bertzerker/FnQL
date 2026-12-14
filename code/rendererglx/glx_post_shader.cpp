@@ -1102,6 +1102,8 @@ void GLX_PostShader_RegisterCvars( PostShaderState *state )
 		"Print GLx post shader cache diagnostics. Set to 2 to also dump failed GLSL source." );
 }
 
+#include "glx_ssao.inc"
+
 void GLX_PostShader_OnOpenGLReady( PostShaderState *state, const Capabilities &caps )
 {
 	if ( !state ) {
@@ -1137,6 +1139,7 @@ void GLX_PostShader_OnOpenGLReady( PostShaderState *state, const Capabilities &c
 	}
 
 	GLX_PostShader_SetReason( state, "GLSL post shader cache ready" );
+	ssaoState = state;
 }
 
 void GLX_PostShader_Shutdown( PostShaderState *state, qboolean deletePrograms )
@@ -1145,6 +1148,10 @@ void GLX_PostShader_Shutdown( PostShaderState *state, qboolean deletePrograms )
 		return;
 	}
 
+	if ( ssaoState == state ) {
+		FreeSsaoPrograms( deletePrograms );
+		ssaoState = nullptr;
+	}
 	GLX_PostShader_ResetRuntime( state, deletePrograms );
 }
 

@@ -1845,7 +1845,7 @@ void SV_AddOperatorCommands( void ) {
 	}
 	initialized = true;
 
-	static constexpr std::array<operatorCommand_t, 13> commands = {{
+	static constexpr std::array<operatorCommand_t, 14> commands = {{
 		{ "heartbeat", SV_Heartbeat_f },
 		{ "kick", SV_Kick_f },
 		{ "kickbots", SV_KickBots_f },
@@ -1859,6 +1859,7 @@ void SV_AddOperatorCommands( void ) {
 		{ "killserver", SV_KillServer_f },
 		{ "filter", SV_AddFilter_f },
 		{ "filtercmd", SV_AddFilterCmd_f },
+		{ "sv_checkpaks", SV_CheckPaks_f },
 	}};
 	static constexpr std::array<operatorCommand_t, 3> workshopCommands = {{
 		{ "steam_downloadugc", SV_SteamDownloadUGC_f },

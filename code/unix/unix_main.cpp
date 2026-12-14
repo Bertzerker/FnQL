@@ -115,6 +115,21 @@ tty_err Sys_ConsoleInputInit( void );
 // bk001207
 #define MEM_THRESHOLD 96*1024*1024
 
+#ifndef DEDICATED
+void Sys_PhysicalMemoryMiB( unsigned *total, unsigned *available ) {
+	*total = *available = 0;
+#if defined(_SC_PHYS_PAGES) && defined(_SC_AVPHYS_PAGES) && defined(_SC_PAGESIZE)
+	const long pages = sysconf( _SC_PHYS_PAGES );
+	const long freePages = sysconf( _SC_AVPHYS_PAGES );
+	const long size = sysconf( _SC_PAGESIZE );
+	if ( pages > 0 && freePages > 0 && size > 0 ) {
+		*total = (unsigned)( (uint64_t)pages * size >> 20 );
+		*available = (unsigned)( (uint64_t)freePages * size >> 20 );
+	}
+#endif
+}
+#endif
+
 /*
 ==================
 Sys_LowPhysicalMemory()

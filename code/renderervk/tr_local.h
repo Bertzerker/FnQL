@@ -57,6 +57,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../renderercommon/tr_global_fog.h"
 #include "../renderercommon/tr_liquid.h"
 #include "../renderercommon/tr_underwater.h"
+#include "../renderercommon/tr_vector.h"
 #include "tr_common.h"
 #include "iqm.h"
 
@@ -202,6 +203,10 @@ typedef struct {
 	vec3_t		shadowLightDir;	// normalized direction towards light
 #endif
 	qboolean	intShaderTime;
+	qboolean	hasVectorUV;
+	float		vectorUV[4];
+	int			vectorSize;
+	struct shader_s *vectorShader;
 } trRefEntity_t;
 
 
@@ -677,6 +682,7 @@ typedef struct image_s {
 	GLint		internalFormat;
 	int			TMU;				// only needed for voodoo2
 #endif
+	int			vectorAssetId;		// >= 0 when backed by a parsed SVG vector asset
 
 } image_t;
 
@@ -858,6 +864,12 @@ typedef struct {
 	vec3_t		axis[3];
 	vec3_t		bounds[2];
 } csmCascadePlan_t;
+
+// Must match the start of the fade in csm_shadow.frag.
+#define CSM_FADE_START 0.9f
+static ID_INLINE float R_CSMReceiverNear( const csmCascadePlan_t *cascade, int index ) {
+	return index == 0 ? 0.0f : cascade->splitNear * CSM_FADE_START;
+}
 
 typedef struct {
 	qboolean	enabled;
@@ -1450,6 +1462,7 @@ typedef struct {
 	int			vboItemIndex;
 #endif
 	float		*normals;
+	vec3_t		bounds[2];
 
 	// triangle definitions (no normals at points)
 	int			numPoints;
@@ -1540,6 +1553,9 @@ typedef struct srfIQModel_s {
 	int		first_vertex, num_vertexes;
 	int		first_triangle, num_triangles;
 	int		first_influence, num_influences;
+#ifdef USE_VULKAN
+	const struct iqmStencilEdge_s *stencilEdges;
+#endif
 } srfIQModel_t;
 
 
@@ -1662,6 +1678,7 @@ typedef struct {
 	const byte	*vis;			// may be passed in by CM_LoadMap to save space
 
 	byte		*novis;			// clusterBytes of 0xff
+	qboolean	distanceLimitedVis;	// Q3Map2 may discard visible clusters past the fog range
 
 	char		*entityString;
 	const char	*entityParsePoint;
@@ -1767,6 +1784,7 @@ typedef struct {
 	int		c_lit_leafs;
 	int		c_lit_surfs;
 	int		c_lit_culls;
+	int		c_lit_range_culls;
 	int		c_lit_masks;
 	int		c_dlightShadowConsidered;
 	int		c_dlightShadowCandidates;
@@ -1849,6 +1867,8 @@ typedef struct {
 	int		c_spotShadowAtlasCacheUncacheable;
 	int		c_csmShadowAtlasSurfaces;
 	int		c_csmShadowAtlasCacheHits;
+	int		c_csmRestorePixels, c_csmRestoreTotal, c_shadowBindingHits;
+	int		c_pointFacesReused, c_pointFacesMoving, c_pointFacesTotal;
 	int		c_csmShadowAtlasCacheMisses;
 	int		c_csmShadowAtlasCacheUncacheable;
 	int		c_csmShadowAtlasMsec;
@@ -2111,6 +2131,7 @@ extern cvar_t	*r_fastsky;				// controls whether sky should be cleared or drawn
 extern cvar_t	*r_neatsky;				// nomip and nopicmip for skyboxes, cnq3 like look
 extern cvar_t	*r_drawSun;				// controls drawing of sun quad
 extern cvar_t	*r_dynamiclight;		// dynamic lights enabled/disabled
+extern cvar_t *r_ssao, *r_ssaoStrength, *r_ssaoRadius;
 extern cvar_t	*r_depthFade;			// soft-particle depth fade enabled/disabled
 extern cvar_t	*r_globalFog;			// opt-in per-map screen-space global fog
 extern cvar_t	*r_globalFogStrength;	// global fog opacity multiplier
@@ -2144,6 +2165,8 @@ extern cvar_t	*r_dlightShadowFilter;		// 0 - 2
 extern cvar_t	*r_dlightShadowMaxLights;	// 0 - MAX_DLIGHTS
 extern cvar_t	*r_dlightShadowResolution;	// 64 - 1024
 extern cvar_t	*r_dlightShadowDebug;		// 0 - 1
+#define USE_POINT_SHADOW_PVS
+extern cvar_t	*r_dlightShadowPVS;
 extern cvar_t	*r_spotShadows;			// 0 - 1
 extern cvar_t	*r_spotShadowMaxLights;	// 0 - SPOT_SHADOW_MAX_LIGHTS
 extern cvar_t	*r_spotShadowResolution;	// 64 - 1024
@@ -2165,6 +2188,9 @@ extern cvar_t	*r_surfaceLightProxyMaxLights; // 0 - MAX_DLIGHTS
 extern cvar_t	*r_surfaceLightProxyShadows;	// 0 - 1
 extern cvar_t	*r_surfaceLightProxyShadowMaxLights; // 0 - MAX_DLIGHTS
 extern cvar_t	*r_surfaceLightProxyDebug;	// 0 - 1
+extern cvar_t	*r_csmWorldCache;
+extern cvar_t	*r_shadowReuse;
+extern cvar_t	*r_csmFastPath;
 extern cvar_t	*r_csmShadows;			// 0 - 1
 extern cvar_t	*r_csmCascadeCount;		// 1 - CSM_MAX_CASCADES
 extern cvar_t	*r_csmMaxDistance;		// maximum shadowed camera distance
@@ -2181,6 +2207,10 @@ extern cvar_t	*r_csmDebugFallback;		// 0 - 4
 extern cvar_t	*r_shadowCorrectness;	// 0 - 1
 #ifdef USE_VULKAN
 extern cvar_t	*r_device;
+extern cvar_t	*r_vkGeometryUpload;
+extern cvar_t	*r_vkIQMCache;
+extern cvar_t	*r_vkVertexCache;
+extern cvar_t	*r_vkVertexCacheMegs;
 #ifdef USE_VBO
 extern cvar_t	*r_vbo;
 #endif
@@ -2537,6 +2567,9 @@ typedef struct shaderCommands_s
 
 #ifdef USE_VULKAN
 	Vk_Depth_Range depthRange;
+	int iqmVertexes; // Count only batches entirely produced by the IQM tessellator.
+	int iqmIndexes, iqmSections;
+	const srfIQModel_t *iqmOrder[16];
 #endif
 
 	// info extracted from current shader
@@ -2554,6 +2587,9 @@ typedef struct shaderCommands_s
 
 extern	shaderCommands_t	tess;
 
+#ifdef USE_PMLIGHT
+qboolean RB_UsesDepthOnlyCaster( void );
+#endif
 void RB_BeginSurface( shader_t *shader, int fogNum );
 void RB_EndSurface( void );
 void RB_CheckOverflow( int verts, int indexes );
@@ -2609,6 +2645,11 @@ LIGHTS
 
 ============================================================
 */
+void RB_InvalidateCSMWorld( void );
+#include "../renderercommon/tr_shadow_write_bounds.h"
+void RB_TrackCSMWrites( csmWriteBounds_t *bounds );
+void RB_ShadowBindingScope( qboolean start );
+qboolean RB_CSMRestoreRegion( int index, int size, int *x, int *y, int *w, int *h );
 void R_DlightBmodel( bmodel_t *bmodel );
 void R_SetupEntityLighting( const trRefdef_t *refdef, trRefEntity_t *ent );
 void R_TransformDlights( int count, dlight_t *dl, orientationr_t *or );
@@ -2746,6 +2787,15 @@ void R_MDRAddAnimSurfaces( trRefEntity_t *ent, dlightShadowCasterContext_t *cast
 void RB_MDRSurfaceAnim( mdrSurface_t *surface );
 qboolean R_LoadIQM (model_t *mod, void *buffer, int filesize, const char *name );
 void R_AddIQMSurfaces( trRefEntity_t *ent, dlightShadowCasterContext_t *casterContext );
+#include "../renderercommon/tr_stencil.h"
+void RB_ResetIQMPoses( void );
+#if defined(_WIN64) && defined(USE_PMLIGHT)
+extern cvar_t *r_iqmWorkers;
+void RB_PrepareIQMSkins( const drawSurf_t *surfs, int count );
+#endif
+#ifdef USE_PMLIGHT
+qboolean RB_IQMSkinBounds( const srfIQModel_t *surf, vec3_t mins, vec3_t maxs );
+#endif
 void RB_IQMSurfaceAnim( const surfaceType_t *surface );
 int R_IQMLerpTag( orientation_t *tag, iqmData_t *data,
                   int startFrame, int endFrame,
