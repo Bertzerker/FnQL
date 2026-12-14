@@ -59,6 +59,10 @@ using fnql::ScopedFileHandle;
 using fnql::ScopedFilePosition;
 using fnql::ToQboolean;
 
+#ifdef _WIN32
+extern "C" void Sys_ReadJoinPassword( const char *address, char *out, unsigned capacity );
+#endif
+
 namespace {
 
 constexpr const char *LEGACY_DEMOEXT = "dm3";
@@ -75,6 +79,12 @@ struct SteamChallengeTicket {
 };
 
 SteamChallengeTicket steamChallengeTicket;
+
+#ifdef _WIN32
+// Keep launcher credentials out of cvars, console history and subsequent joins.
+static char joinPassword[128];
+static netadr_t joinAddress;
+#endif
 
 static void CL_ClearSteamChallengeTicket() {
 	if ( steamChallengeTicket.handle != 0 ) {
@@ -2054,6 +2064,9 @@ qboolean CL_Disconnect( qboolean showMainMenu ) {
 	// Wipe in place; avoid manufacturing a sizeable aggregate temporary on the
 	// comparatively small Win32 client thread stack.
 	Com_Memset( &clc, 0, sizeof( clc ) );
+#ifdef _WIN32
+	Com_Memset( joinPassword, 0, sizeof( joinPassword ) );
+#endif
 
 	cls.state = CA_DISCONNECTED;
 
@@ -2425,6 +2438,10 @@ static void CL_Connect_f( void ) {
 	serverString = NET_AdrToStringwPort( &clc.serverAddress );
 
 	Com_Printf( "%s resolved to %s\n", cls.servername, serverString );
+#ifdef _WIN32
+	joinAddress = clc.serverAddress;
+	Sys_ReadJoinPassword( serverString, joinPassword, sizeof( joinPassword ) );
+#endif
 
 	if ( cl_guidServerUniq->integer )
 		CL_UpdateGUID( serverString, strlen( serverString ) );
@@ -3523,6 +3540,14 @@ static void CL_CheckForResend( void ) {
 
 		infoTruncated = qfalse;
 		Q_strncpyz( info.data(), Cvar_InfoString( CVAR_USERINFO, &infoTruncated ), static_cast<int>( info.size() ) );
+#ifdef _WIN32
+		if ( joinPassword[0] && NET_CompareAdr( &joinAddress, &clc.serverAddress ) ) {
+			if ( !Info_SetValueForKey_s( info.data(), MAX_USERINFO_LENGTH, "password", joinPassword ) ) {
+				Com_Error( ERR_DROP, "Not enough room for server password" );
+				return;
+			}
+		}
+#endif
 
 		// remove some non-important keys that may cause overflow during connection
 		if ( strlen( info.data() ) > MAX_USERINFO_LENGTH - 64 ) {
@@ -4029,6 +4054,9 @@ static bool CL_ConnectionlessPacket( const netadr_t *from, msg_t *msg ) {
 			Netchan_SelectWireProfile( negotiatedProtocol, clc.compat ) );
 
 		cls.state = CA_CONNECTED;
+#ifdef _WIN32
+		Com_Memset( joinPassword, 0, sizeof( joinPassword ) );
+#endif
 		clc.lastPacketSentTime = cls.realtime - 9999; // send first packet immediately
 		return true;
 	}

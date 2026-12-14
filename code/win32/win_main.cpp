@@ -68,6 +68,28 @@ static void Sys_WriteHeadlessOutput( DWORD stream, const char *text ) {
 
 #ifndef DEDICATED
 
+// Launchers can forward one game password over redirected stdin. Never read a
+// console or a file. The environment carries only the resolved server address.
+void Sys_ReadJoinPassword( const char *address, char *out, unsigned capacity ) {
+	char target[128]{};
+	DWORD len = GetEnvironmentVariableA( "FNQL_JOIN_ADDRESS", target, sizeof( target ) );
+	if ( !len ) return;
+	SetEnvironmentVariableA( "FNQL_JOIN_ADDRESS", nullptr );
+	if ( len >= sizeof( target ) || strcmp( target, address ) ) return;
+	HANDLE input = GetStdHandle( STD_INPUT_HANDLE );
+	if ( !input || input == INVALID_HANDLE_VALUE || GetFileType( input ) != FILE_TYPE_PIPE ) return;
+	DWORD available = 0, count = 0;
+	if ( !PeekNamedPipe( input, nullptr, 0, nullptr, &available, nullptr ) ||
+		!available || available >= capacity ) return;
+	if ( !ReadFile( input, out, available, &count, nullptr ) || count != available ) {
+		SecureZeroMemory( out, capacity );
+		return;
+	}
+	out[count] = '\0';
+	if ( strlen( out ) != count || strpbrk( out, "\r\n" ) || !Info_ValidateKeyValue( out ) )
+		SecureZeroMemory( out, capacity );
+}
+
 // Prefer the high-performance GPU on hybrid Windows systems.
 __declspec(dllexport) DWORD NvOptimusEnablement = 0x00000001;		// NVIDIA
 __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;	// AMD
